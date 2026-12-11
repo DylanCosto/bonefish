@@ -21,11 +21,9 @@ They are available for Linux x86_64 and arm64 (glibc 2.28+: RHEL/Rocky 8+, Ubunt
 10+) and macOS on Apple silicon. Unpack the archive, open its directory and run
 `./bonefish --version`. Use `./bonefish` in the examples below unless you have put it on your PATH.
 
-**From crates.io.** The [registry build](https://crates.io/crates/bonefish-aligner)
-can lag behind GitHub releases. For the v0.5.2 fix to base-modification tags on partial
-records, use the [v0.5.2 release](https://github.com/DylanCosto/bonefish/releases/tag/v0.5.2)
-or newer. Check the installed version before comparing results. The jemalloc build needs
-a C toolchain and a recent stable Rust toolchain.
+Install [bonefish-aligner](https://crates.io/crates/bonefish-aligner) with a recent stable
+Rust toolchain and a C compiler for jemalloc. Use v0.5.2 or later for the fix to
+base-modification tags on partial records.
 
 ```bash
 cargo install --locked bonefish-aligner --features jemalloc
