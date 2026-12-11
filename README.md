@@ -28,7 +28,7 @@ or newer. Check the installed version before comparing results. The jemalloc bui
 a C toolchain and a recent stable Rust toolchain.
 
 ```bash
-cargo install bonefish-aligner --features jemalloc
+cargo install --locked bonefish-aligner --features jemalloc
 bonefish --version
 ```
 
