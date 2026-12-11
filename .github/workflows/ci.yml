@@ -31,6 +31,9 @@ jobs:
           fi
       - name: Tests (unit, golden-output regression, doctests)
         run: cargo test --release --locked --features jemalloc
+      - name: Check expected outputs with debug overflow checks
+        if: matrix.os == 'ubuntu-24.04'
+        run: cargo test --locked -p bonefish-aligner --test regression outputs_match_expected
       - name: Validation scripts and recorded evidence
         run: |
           python3 -B -m unittest discover -s scripts/validation -p 'test_*.py'
