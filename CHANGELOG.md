@@ -2,7 +2,15 @@
 
 Each release's binaries and full notes are on the
 [releases page](https://github.com/DylanCosto/bonefish/releases). "Output" means the alignment
-records. Each entry quotes the MD5 of the genome-wide HG001 sample's SAM output, `@PG` lines removed.
+records. Earlier entries quote the MD5 of the genome-wide HG001 sample's SAM output, `@PG` lines removed.
+
+## v0.5.3 (2026-12-11)
+
+- A worker panic now stops the run with a nonzero exit status and a warning
+  that output is incomplete. Discard partial output after an error.
+- Fixed a debug-build overflow. The bundled example now completes with all 160
+  reads, and the regression suite passes with unchanged expected output hashes.
+- Updated the CLI description and made the documentation links work from downloads.
 
 ## v0.5.2 (2026-11-25)
 
