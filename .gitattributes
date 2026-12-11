@@ -4,3 +4,9 @@ docs/validation/**/evidence/** linguist-generated=true
 docs/validation/**/evidence/**/*.patch whitespace=-blank-at-eol
 # Preserve the timestamped CI log bytes, including trailing spaces on empty messages.
 docs/validation/2026-10-13-neon-clean-dp/evidence/native-ci.log whitespace=-blank-at-eol
+
+# Keep release packaging, fixture builders and validation scripts out of language statistics.
+scripts/**/*.py linguist-detectable=false
+scripts/**/*.sh linguist-detectable=false
+packaging/bioconda/build.sh linguist-detectable=false
+Dockerfile linguist-detectable=false
