@@ -218,7 +218,10 @@ fn interrupt_removes_temporary_files() {
     let reads = dir.join("reads.fq");
     let mut text = String::new();
     flate2::read::MultiGzDecoder::new(std::fs::File::open(data("reads.fq.gz")).unwrap()).read_to_string(&mut text).unwrap();
-    std::fs::write(&reads, text.repeat(40)).unwrap();
+    // Unoptimized builds need much longer to reach the first spill. Keep the
+    // full release workload and exercise the same spill and SIGINT assertions in debug.
+    let repetitions = if cfg!(debug_assertions) { 4 } else { 40 };
+    std::fs::write(&reads, text.repeat(repetitions)).unwrap();
     let out = dir.join("out.bam");
     let mut child = Command::new(env!("CARGO_BIN_EXE_bonefish"))
         .args(["-a", "-t2", "-I100k", "--sort-mem", "64k", "-o"]).arg(&out)
@@ -234,7 +237,11 @@ fn interrupt_removes_temporary_files() {
     let start = Instant::now();
     while !temporary(&dir).iter().any(|n| n.ends_with(".run")) {
         assert!(child.try_wait().unwrap().is_none(), "the run ended before it wrote a sorter run");
-        assert!(start.elapsed() < Duration::from_secs(60), "no sorter run appeared");
+        if start.elapsed() >= Duration::from_secs(60) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("no sorter run appeared");
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(temporary(&dir).iter().any(|n| n.starts_with("bonefish-split-")));

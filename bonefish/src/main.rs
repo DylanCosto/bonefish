@@ -28,7 +28,7 @@ use tui::{RefWork, Stage, Tui};
 
 #[derive(Parser, Debug)]
 #[command(name = "bonefish")]
-#[command(version, about = "bonefish: a fast aligner for Oxford Nanopore DNA reads")]
+#[command(version, about = "bonefish: a fast aligner for Oxford Nanopore DNA, RNA and cDNA, and PacBio HiFi DNA")]
 struct Cli {
     #[command(flatten)]
     align: AlignArgs,
@@ -1649,9 +1649,10 @@ fn map_one_part(
                 // usize::MAX = "outstanding fell below the low-water mark", else a finished chunk id.
                 let (tx_done, rx_done) = std::sync::mpsc::channel::<usize>();
                 let align_one = &align_one;
-                let mut send_failed = false;
-                // Set when the writer has stopped (e.g. the output pipe closed): queued reads are
-                // skipped rather than aligned for nobody.
+                // A failed writer or worker stops admission. Keep the first failed read
+                // until the writer has drained and the reader has been disconnected.
+                let worker_error = std::sync::OnceLock::<String>::new();
+                let worker_error = &worker_error;
                 let abort = std::sync::atomic::AtomicBool::new(false);
                 let abort = &abort;
                 rayon::in_place_scope(|sc| {
@@ -1660,6 +1661,7 @@ fn map_one_part(
                     let mut next_id = 0usize;
                     let mut input_done = false;
                     loop {
+                        if abort.load(Ordering::Acquire) { break; }
                         // Write out completed chunks in order.
                         while let Some((id, _)) = in_flight.front() {
                             if !finished.remove(id) { break; }
@@ -1671,10 +1673,11 @@ fn map_one_part(
                                     Err(back) => { c = back; std::thread::yield_now(); }
                                 }
                             };
+                            if abort.load(Ordering::Acquire) { break; }
                             let results: Vec<(String, AlignmentStats)> = c.done.into_iter().map(|r| r.into_inner().expect("every read aligned")).collect();
-                            if tx_out.send((results, c.pos)).is_err() { send_failed = true; abort.store(true, Ordering::Relaxed); break; }
+                            if tx_out.send((results, c.pos)).is_err() { abort.store(true, Ordering::Release); break; }
                         }
-                        if send_failed { break; }
+                        if abort.load(Ordering::Acquire) { break; }
                         let admit = in_flight.len() < MIN_IN_FLIGHT
                             || (in_flight.len() < MAX_IN_FLIGHT && outstanding.load(Ordering::Acquire) < low_water);
                         if !input_done && admit {
@@ -1698,7 +1701,8 @@ fn map_one_part(
                                                 align_one(ctx, map_ctx, read)
                                             }) };
                                             let r = r.unwrap_or_else(|_| {
-                                                notice(run.tui, format_args!("[WARNING] alignment panicked for read: {}", read.0));
+                                                let _ = worker_error.set(read.0.clone());
+                                                abort.store(true, Ordering::Release);
                                                 (String::new(), AlignmentStats::default())
                                             });
                                             let _ = c.done[ri].set(r);
@@ -1722,11 +1726,15 @@ fn map_one_part(
                         }
                     }
                 });
-                // A failed writer stops the coordinator from draining the input queue.
+                // A failed writer or worker stops the coordinator from draining the input queue.
                 // Disconnect it before the scope waits for a reader blocked in send().
                 drop(rx);
                 drop(tx_out);
-                writer_handle.join().expect("writer thread panicked")
+                let stats = writer_handle.join().expect("writer thread panicked")?;
+                if let Some(name) = worker_error.get() {
+                    anyhow::bail!("alignment panicked for read {name:?}. Output is incomplete");
+                }
+                Ok(stats)
             })?;
             if let Some(e) = read_err.into_inner().unwrap() {
                 anyhow::bail!("{}: {}", query_path, e);

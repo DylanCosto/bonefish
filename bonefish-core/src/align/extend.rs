@@ -1339,7 +1339,13 @@ fn gap_subanchored(qs: &[u8], ts: &[u8], mat: &[i8], q: i8, e: i8, q2: i8, e2: i
     let mut segs: Vec<(usize, usize, usize)> = Vec::new(); // (q0, t0, len)
     for &(hq, ht) in &chain {
         let (hq, ht) = (hq as usize, ht as usize);
-        if let Some(last) = segs.last_mut() && hq - last.0 == ht - last.1 && hq <= last.0 + last.2 {
+        // Trimming an overlap can advance the previous start past the next hit.
+        // Compare both deltas modulo usize, preserving the release build's comparison
+        // even when one or both deltas are negative.
+        if let Some(last) = segs.last_mut()
+            && hq.wrapping_sub(last.0) == ht.wrapping_sub(last.1)
+            && hq <= last.0 + last.2
+        {
             last.2 = last.2.max(hq + K - last.0);
             continue;
         }

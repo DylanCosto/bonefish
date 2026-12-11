@@ -18,12 +18,18 @@ SAM, PAF or a sorted, indexed BAM in one step.
 
 **Prebuilt binaries:** download from the [latest release](https://github.com/DylanCosto/bonefish/releases/latest).
 They are available for Linux x86_64 and arm64 (glibc 2.28+: RHEL/Rocky 8+, Ubuntu 20.04+, Debian
-10+) and macOS on Apple silicon. Unpack and run `./bonefish`.
+10+) and macOS on Apple silicon. Unpack the archive, open its directory and run
+`./bonefish --version`. Use `./bonefish` in the examples below unless you have put it on your PATH.
 
-**From crates.io**, with a recent stable Rust toolchain (installs the `bonefish` command):
+**From crates.io.** The [registry build](https://crates.io/crates/bonefish-aligner)
+can lag behind GitHub releases. For the v0.5.2 fix to base-modification tags on partial
+records, use the [v0.5.2 release](https://github.com/DylanCosto/bonefish/releases/tag/v0.5.2)
+or newer. Check the installed version before comparing results. The jemalloc build needs
+a C toolchain and a recent stable Rust toolchain.
 
 ```bash
 cargo install bonefish-aligner --features jemalloc
+bonefish --version
 ```
 
 **From source**, with a recent stable Rust toolchain:
@@ -71,7 +77,7 @@ terminal on stdout, bonefish uses its regular status messages.
 
 For repeated runs, build an index once: `bonefish -d ref.raw --idx-raw ref.fa`. It loads in under
 a second; add `-x rna` or `-x cdna` for a spliced index. New to bonefish? The
-[tutorial](docs/tutorial.md) goes from ONT's public demo data to a sorted BAM and methylation calls
+[tutorial](https://github.com/DylanCosto/bonefish/blob/main/docs/tutorial.md) goes from ONT's public demo data to a sorted BAM and methylation calls
 in a few minutes.
 
 | preset | for |
@@ -83,8 +89,8 @@ in a few minutes.
 | `tx` | RNA or cDNA to a transcriptome, for quantification with oarfish or NanoCount (minimap2 `map-ont -N 100`) |
 
 Input formats, output options, memory use and CPU support are covered in
-[docs/usage.md](docs/usage.md). To replace minimap2 in an existing pipeline, including ONT's
-wf-human-variation, see [docs/pipelines.md](docs/pipelines.md).
+[docs/usage.md](https://github.com/DylanCosto/bonefish/blob/main/docs/usage.md). To replace minimap2 in an existing pipeline, including ONT's
+wf-human-variation, see [docs/pipelines.md](https://github.com/DylanCosto/bonefish/blob/main/docs/pipelines.md).
 
 ## Speed and accuracy
 
@@ -118,9 +124,9 @@ minimap2's at gene level at r = 0.9995-0.99997.
 bonefish is also faster than dorado's aligner (4.3x), mm2plus (5.1x), mm2-fast (14x) and
 Winnowmap2 (38x).
 
-- **Datasets and comparisons:** [docs/benchmarks.md](docs/benchmarks.md) has the datasets,
+- **Datasets and comparisons:** [docs/benchmarks.md](https://github.com/DylanCosto/bonefish/blob/main/docs/benchmarks.md) has the datasets,
   commands, every comparison, and the known differences from minimap2.
-- **Raw evidence:** [docs/validation](docs/validation/README.md) indexes the reports behind each
+- **Raw evidence:** [docs/validation](https://github.com/DylanCosto/bonefish/blob/main/docs/validation/README.md) indexes the reports behind each
   number.
 - **Other read types:** the reports cover metagenomes, duplex reads, other references
   (T2T-CHM13, ALT contigs), simulated reads with known origin, medically relevant genes, tandem
@@ -161,8 +167,8 @@ with `Preset::Dna`, `Preset::Hifi`, `Preset::Rna` and `Preset::Cdna`. See `bonef
 
 ## Contributing
 
-Bug reports and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Changes in each
-release are listed in [CHANGELOG.md](CHANGELOG.md).
+Bug reports and pull requests are welcome; see [CONTRIBUTING.md](https://github.com/DylanCosto/bonefish/blob/main/CONTRIBUTING.md). Changes in each
+release are listed in [CHANGELOG.md](https://github.com/DylanCosto/bonefish/blob/main/CHANGELOG.md).
 
 ## Credits and license
 
