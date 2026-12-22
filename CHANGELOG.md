@@ -4,6 +4,12 @@ Each release's binaries and full notes are on the
 [releases page](https://github.com/DylanCosto/bonefish/releases). "Output" means the alignment
 records. Earlier entries quote the MD5 of the genome-wide HG001 sample's SAM output, `@PG` lines removed.
 
+## Unreleased
+
+**New: `-x hifi:inv`** (`Preset::HifiInv`), the `hifi` preset with `-z 400,50`: it also splits
+reads at inversions shorter than about 200 bp, which `hifi` aligns straight through. Its effect on
+whole-genome variant calls has not been measured. The output of every other preset is unchanged.
+
 ## v0.5.3 (2026-12-11)
 
 - A worker panic now stops the run with a nonzero exit status and a warning

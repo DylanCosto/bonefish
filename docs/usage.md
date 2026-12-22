@@ -6,6 +6,7 @@
 |---|---|---|
 | `dna` (default; alias `ont`) | ONT genomic DNA: R10.4.1 or R9.4.1, sup or hac, ultra-long | `-x lr:hq`, with cheaper chaining and alignment |
 | `hifi` | PacBio HiFi genomic DNA; uses `dna` indexes | `-x map-hifi` |
+| `hifi:inv` | `hifi`, also splitting reads at short inversions; the same as `-x hifi -z 400,50` | `-x map-hifi -z 400,50` |
 | `rna` | direct RNA (RNA004), spliced to a genome | `-x splice -uf -k14` |
 | `cdna` | cDNA, spliced to a genome, transcript strand from splice signals | `-x splice` |
 | `splice:hq` | accurate cDNA | `-x splice:hq` |
@@ -14,6 +15,13 @@
 The minimap2 names `lr:hq`, `lr:hq-fast`, `map-ont` and `lr` are accepted for `dna`, `map-hifi` for
 `hifi` and `splice` for `cdna`. Preset names ignore case. PacBio Iso-Seq/Kinnex RNA has not been
 validated. Short-read and assembly presets are not supported.
+
+**Short inversions in HiFi reads.** `hifi` tests for an inversion where the alignment score drops by
+200, as minimap2 does by default, and aligns straight through an inversion too short for that (about
+200 bp or less), so a structural-variant caller sees no breakpoints. `hifi:inv` tests at a drop of
+50, as pbmm2 does, and gives the inverted piece its own supplementary alignment. On simulated reads
+it splits inversions of 60 to 150 bp that `hifi` does not. Its effect on small-variant and
+structural-variant accuracy over a whole genome has not been measured, so `hifi` is unchanged.
 
 ## Indexes
 
