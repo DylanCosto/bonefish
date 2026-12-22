@@ -214,6 +214,8 @@ pub struct FilteringParams {
     pub seed: i32,
     pub chain_skip_scale: f32,
     pub max_qlen: i32,
+    /// Trim supplementary alignments so that no read base is aligned twice (see `align::trim`).
+    pub trim_overlaps: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -310,6 +312,7 @@ impl Default for MapOptions {
                 seed: 11,
                 chain_skip_scale: 0.0,
                 max_qlen: 0,
+                trim_overlaps: false,
             },
             flags: AlignFlags::empty(),
             // 100 Mbp: as fast as 500 Mbp at 16 threads on a human genome, 2.7 GB less memory.

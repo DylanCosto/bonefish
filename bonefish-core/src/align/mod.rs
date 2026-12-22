@@ -46,5 +46,6 @@ pub mod splice;
 pub mod split;
 pub mod strobemer;
 pub mod syncmer;
+pub(crate) mod trim;
 pub mod wfa;
 pub mod stats;

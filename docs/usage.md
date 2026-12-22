@@ -6,7 +6,7 @@
 |---|---|---|
 | `dna` (default; alias `ont`) | ONT genomic DNA: R10.4.1 or R9.4.1, sup or hac, ultra-long | `-x lr:hq`, with cheaper chaining and alignment |
 | `hifi` | PacBio HiFi genomic DNA; uses `dna` indexes | `-x map-hifi` |
-| `hifi:inv` | `hifi`, also splitting reads at short inversions; the same as `-x hifi -z 400,50` | `-x map-hifi -z 400,50` |
+| `hifi:inv` | `hifi`, for structural-variant callers that look for inversions; the same as `-x hifi -A1 -B4 -O6,26 -E2,1 -z 400,50 --trim-overlaps` | `-x map-hifi -z 400,50` |
 | `rna` | direct RNA (RNA004), spliced to a genome | `-x splice -uf -k14` |
 | `cdna` | cDNA, spliced to a genome, transcript strand from splice signals | `-x splice` |
 | `splice:hq` | accurate cDNA | `-x splice:hq` |
@@ -16,12 +16,19 @@ The minimap2 names `lr:hq`, `lr:hq-fast`, `map-ont` and `lr` are accepted for `d
 `hifi` and `splice` for `cdna`. Preset names ignore case. PacBio Iso-Seq/Kinnex RNA has not been
 validated. Short-read and assembly presets are not supported.
 
-**Short inversions in HiFi reads.** `hifi` tests for an inversion where the alignment score drops by
-200, as minimap2 does by default, and aligns straight through an inversion too short for that (about
-200 bp or less), so a structural-variant caller sees no breakpoints. `hifi:inv` tests at a drop of
-50, as pbmm2 does, and gives the inverted piece its own supplementary alignment. On simulated reads
-it splits inversions of 60 to 150 bp that `hifi` does not. Its effect on small-variant and
-structural-variant accuracy over a whole genome has not been measured, so `hifi` is unchanged.
+**Inversions in HiFi reads.** `hifi:inv` differs from `hifi` in three things, all of which pbmm2 also does:
+
+- It tests for an inversion where the alignment score drops by 50, not 200. `hifi`, as minimap2 by
+  default, aligns straight through an inversion of about 200 bp or less. The inverted piece must
+  score 80, so inversions under about 100 bp can still be missed.
+- It scores with `-A1 -B4 -O6,26 -E2,1` throughout. Under the `hifi` scoring some pieces of split
+  reads run on past the breakpoint.
+- It trims overlaps (`--trim-overlaps`). At a breakpoint inside a repeat both pieces of a read align
+  the whole repeat. The primary alignment stays whole, and each supplementary one keeps only read
+  bases that no earlier piece has aligned; a piece left with fewer than 50 is dropped. Mapping
+  quality, `AS` and `ms` stay those of the untrimmed alignment.
+
+`--trim-overlaps` works with the other presets too. It needs the whole reference in one index part.
 
 ## Indexes
 

@@ -47,7 +47,7 @@ pub enum Preset {
     Tx,
     /// PacBio HiFi genomic DNA (minimap2 `-x map-hifi`).
     Hifi,
-    /// [`Preset::Hifi`], also splitting reads at short inversions.
+    /// PacBio HiFi genomic DNA, aligned so that structural-variant callers find inversions.
     HifiInv,
 }
 
@@ -652,12 +652,18 @@ pub fn apply_preset_str(opt: &mut MapOptions, k: &mut usize, w: &mut usize, pres
             apply_preset_str(opt, k, w, "dna")?;
             opt.alignment.gap_cluster_realign = Some([1, 4, 6, 2, 26, 1]);
         },
-        // The hifi preset, testing for an inversion where the score drops by 50 (pbmm2's -Z 400,50)
-        // instead of 200. Under lr:hq scoring an inversion of some 200 bp or less costs less than
-        // 200, so the hifi preset aligns through it as a run of mismatches and small gaps.
+        // The hifi preset with the three things pbmm2 does that let a structural-variant caller find
+        // inversions: test for one where the score drops by 50 instead of 200 (shorter ones are
+        // otherwise aligned through as mismatches and small gaps); map-hifi scoring throughout,
+        // under which the pieces of a split read end at the breakpoint (under lr:hq scoring some
+        // run on past it); and no read base aligned by two pieces, which places a breakpoint
+        // inside a repeat.
         "hifi:inv" => {
             apply_preset_str(opt, k, w, "hifi")?;
             opt.alignment.zdrop_inv = 50;
+            opt.filtering.trim_overlaps = true;
+            let sc = &mut opt.scoring;
+            (sc.match_score, sc.mismatch_penalty, sc.gap_open, sc.gap_extend, sc.gap_open2, sc.gap_extend2) = (1, 4, 6, 2, 26, 1);
         },
         // Spliced alignment of transcripts, as minimap2 2.30/2.31 `-x splice` (options.c): k15 w5,
         // both transcript strands tried (-ub) with splice-site flank scoring, introns up to 200 kb
@@ -1171,10 +1177,12 @@ mod tests {
             pieces.sort_by_key(|p| p.0);
             pieces.iter().map(|p| if p.1 == Strand::Forward { '+' } else { '-' }).collect()
         };
-        for inverted in [60, 80, 101, 150] {
+        for inverted in [101, 150] {
             assert_eq!(strands(Preset::Hifi, inverted), "+", "hifi, {inverted} bp");
             assert_eq!(strands(Preset::HifiInv, inverted), "+-+", "hifi:inv, {inverted} bp");
         }
+        // The inverted piece must score 80 (`min_dp_max`), one per base under hifi:inv's scoring.
+        assert_eq!(strands(Preset::HifiInv, 60), "+", "hifi:inv, 60 bp");
         // Longer ones both split; a read without one stays whole.
         for preset in [Preset::Hifi, Preset::HifiInv] {
             assert_eq!(strands(preset, 400), "+-+", "{preset:?}, 400 bp");
@@ -1208,10 +1216,19 @@ mod tests {
         assert!(hifi.0.contains("gap_cluster_realign: Some([1, 4, 6, 2, 26, 1])"));
         assert_eq!(hifi.0.replace("gap_cluster_realign: Some([1, 4, 6, 2, 26, 1])", "gap_cluster_realign: None"), dna.0);
         assert_eq!(apply("map-hifi").unwrap(), hifi);
-        // hifi:inv: only the inversion z-drop differs.
-        assert!(hifi.0.contains("zdrop: 400, zdrop_inv: 200,"));
+        // hifi:inv: only the inversion z-drop, the scoring and the trimming differ.
         let inv = apply("hifi:inv").unwrap();
-        assert_eq!((inv.0.replace("zdrop_inv: 50,", "zdrop_inv: 200,"), inv.1, inv.2), hifi);
+        let mut as_hifi = inv.0;
+        for (inv_value, hifi_value) in [
+            ("zdrop_inv: 50,", "zdrop_inv: 200,"),
+            ("trim_overlaps: true", "trim_overlaps: false"),
+            ("match_score: 1, mismatch_penalty: 4, gap_open: 6, gap_extend: 2, gap_open2: 26, gap_extend2: 1,",
+             "match_score: 2, mismatch_penalty: 4, gap_open: 4, gap_extend: 2, gap_open2: 24, gap_extend2: 1,"),
+        ] {
+            assert!(as_hifi.contains(inv_value), "hifi:inv sets {inv_value}");
+            as_hifi = as_hifi.replace(inv_value, hifi_value);
+        }
+        assert_eq!((as_hifi, inv.1, inv.2), hifi);
         // Spliced presets (minimap2 -x splice; rna adds -uf -k14), with splice as a cdna alias.
         let cdna = apply("cdna").unwrap();
         assert_eq!((cdna.1, cdna.2), (15, 5));

@@ -6,9 +6,13 @@ records. Earlier entries quote the MD5 of the genome-wide HG001 sample's SAM out
 
 ## Unreleased
 
-**New: `-x hifi:inv`** (`Preset::HifiInv`), the `hifi` preset with `-z 400,50`: it also splits
-reads at inversions shorter than about 200 bp, which `hifi` aligns straight through. Its effect on
-whole-genome variant calls has not been measured. The output of every other preset is unchanged.
+**New: `-x hifi:inv`** (`Preset::HifiInv`), the `hifi` preset for structural-variant callers that
+look for inversions: `-A1 -B4 -O6,26 -E2,1 -z 400,50 --trim-overlaps`.
+
+**New: `--trim-overlaps`**, which trims supplementary alignments so that no read base is aligned
+twice, as pbmm2 does. A breakpoint inside a repeat is then placed once.
+
+The output of every other preset is unchanged.
 
 ## v0.5.3 (2026-12-11)
 
