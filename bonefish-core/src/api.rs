@@ -652,16 +652,18 @@ pub fn apply_preset_str(opt: &mut MapOptions, k: &mut usize, w: &mut usize, pres
             apply_preset_str(opt, k, w, "dna")?;
             opt.alignment.gap_cluster_realign = Some([1, 4, 6, 2, 26, 1]);
         },
-        // The hifi preset with the three things pbmm2 does that let a structural-variant caller find
+        // The hifi preset with the four things pbmm2 does that let a structural-variant caller find
         // inversions: test for one where the score drops by 50 instead of 200 (shorter ones are
         // otherwise aligned through as mismatches and small gaps); map-hifi scoring throughout,
         // under which the pieces of a split read end at the breakpoint (under lr:hq scoring some
-        // run on past it); and no read base aligned by two pieces, which places a breakpoint
-        // inside a repeat.
+        // run on past it); no read base aligned by two pieces, which places a breakpoint inside a
+        // repeat; and the long-join rescue without the --rescue-join shortcut, which overlooks a
+        // short chain lying in a gap of a longer one, so that piece of the read stays unaligned.
         "hifi:inv" => {
             apply_preset_str(opt, k, w, "hifi")?;
             opt.alignment.zdrop_inv = 50;
             opt.filtering.trim_overlaps = true;
+            opt.chaining.rescue_join = false;
             let sc = &mut opt.scoring;
             (sc.match_score, sc.mismatch_penalty, sc.gap_open, sc.gap_extend, sc.gap_open2, sc.gap_extend2) = (1, 4, 6, 2, 26, 1);
         },
@@ -1190,6 +1192,34 @@ mod tests {
         }
     }
 
+    /// A read with a deletion, 1.5 kb of matching sequence, then a short inversion beside an
+    /// insertion. The first pass chains straight past the 1.5 kb, whose own chain lies in the gap.
+    #[test]
+    fn hifi_inv_aligns_a_piece_inside_a_chain_gap() {
+        let mut state: u64 = 11;
+        let mut dna = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    b"ACGT"[(state >> 33) as usize % 4]
+                })
+                .collect()
+        };
+        let (genome, inserted) = (dna(40_000), dna(620));
+        let inversion: Vec<u8> = genome[18_880..19_200].iter().rev()
+            .map(|b| match b { b'A' => b'T', b'C' => b'G', b'G' => b'C', _ => b'A' })
+            .collect();
+        let read = [&genome[10_000..17_000], &genome[17_420..18_880], &inversion, &inserted, &genome[19_200..27_000]].concat();
+        let has_piece = |rescue_join: bool| {
+            let mut aligner = Aligner::from_seqs(vec![("sim".to_string(), genome.clone())], Preset::HifiInv);
+            aligner.options_mut().chaining.rescue_join = rescue_join;
+            let result = aligner.map_seq("read", &read);
+            result.mappings.iter().any(|m| m.strand == Strand::Forward && m.target_start.abs_diff(17_420) < 30 && m.target_end.abs_diff(18_880) < 30)
+        };
+        assert!(!has_piece(true), "the shortcut misses the piece, or this test no longer covers it");
+        assert!(has_piece(false), "hifi:inv aligns the piece");
+    }
+
     #[test]
     fn test_apply_preset_aliases_and_unknown() {
         let apply = |name: &str| {
@@ -1216,12 +1246,13 @@ mod tests {
         assert!(hifi.0.contains("gap_cluster_realign: Some([1, 4, 6, 2, 26, 1])"));
         assert_eq!(hifi.0.replace("gap_cluster_realign: Some([1, 4, 6, 2, 26, 1])", "gap_cluster_realign: None"), dna.0);
         assert_eq!(apply("map-hifi").unwrap(), hifi);
-        // hifi:inv: only the inversion z-drop, the scoring and the trimming differ.
+        // hifi:inv: only the inversion z-drop, the scoring, the trimming and the rescue rule differ.
         let inv = apply("hifi:inv").unwrap();
         let mut as_hifi = inv.0;
         for (inv_value, hifi_value) in [
             ("zdrop_inv: 50,", "zdrop_inv: 200,"),
             ("trim_overlaps: true", "trim_overlaps: false"),
+            ("rescue_join: false", "rescue_join: true"),
             ("match_score: 1, mismatch_penalty: 4, gap_open: 6, gap_extend: 2, gap_open2: 26, gap_extend2: 1,",
              "match_score: 2, mismatch_penalty: 4, gap_open: 4, gap_extend: 2, gap_open2: 24, gap_extend2: 1,"),
         ] {

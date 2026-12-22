@@ -6,7 +6,7 @@
 |---|---|---|
 | `dna` (default; alias `ont`) | ONT genomic DNA: R10.4.1 or R9.4.1, sup or hac, ultra-long | `-x lr:hq`, with cheaper chaining and alignment |
 | `hifi` | PacBio HiFi genomic DNA; uses `dna` indexes | `-x map-hifi` |
-| `hifi:inv` | `hifi`, for structural-variant callers that look for inversions; the same as `-x hifi -A1 -B4 -O6,26 -E2,1 -z 400,50 --trim-overlaps` | `-x map-hifi -z 400,50` |
+| `hifi:inv` | `hifi`, for structural-variant callers that look for inversions; the same as `-x hifi -A1 -B4 -O6,26 -E2,1 -z 400,50 --trim-overlaps --no-rescue-join` | `-x map-hifi -z 400,50` |
 | `rna` | direct RNA (RNA004), spliced to a genome | `-x splice -uf -k14` |
 | `cdna` | cDNA, spliced to a genome, transcript strand from splice signals | `-x splice` |
 | `splice:hq` | accurate cDNA | `-x splice:hq` |
@@ -16,7 +16,7 @@ The minimap2 names `lr:hq`, `lr:hq-fast`, `map-ont` and `lr` are accepted for `d
 `hifi` and `splice` for `cdna`. Preset names ignore case. PacBio Iso-Seq/Kinnex RNA has not been
 validated. Short-read and assembly presets are not supported.
 
-**Inversions in HiFi reads.** `hifi:inv` differs from `hifi` in three things, all of which pbmm2 also does:
+**Inversions in HiFi reads.** `hifi:inv` differs from `hifi` in four things, all of which pbmm2 also does:
 
 - It tests for an inversion where the alignment score drops by 50, not 200. `hifi`, as minimap2 by
   default, aligns straight through an inversion of about 200 bp or less. The inverted piece must
@@ -27,6 +27,10 @@ validated. Short-read and assembly presets are not supported.
   the whole repeat. The primary alignment stays whole, and each supplementary one keeps only read
   bases that no earlier piece has aligned; a piece left with fewer than 50 is dropped. Mapping
   quality, `AS` and `ms` stay those of the untrimmed alignment.
+- It always looks again for long joins between chains (`--no-rescue-join`), for about 10% more CPU
+  time. `hifi` does so only if two chains could follow each other, and can leave a piece of a read
+  unaligned that lies in a gap of a longer chain, such as the sequence between a deletion and an
+  inversion.
 
 `--trim-overlaps` works with the other presets too. It needs the whole reference in one index part.
 

@@ -54,7 +54,7 @@ struct AlignArgs {
     /// Preset applied before other options (names ignore case):
     ///   dna / ont        — ONT reads (R10.4.1 or R9.4.1) vs a reference genome (default)
     ///   hifi             — PacBio HiFi reads vs a reference genome; alias: map-hifi
-    ///   hifi:inv         — hifi, for finding inversions (-A1 -B4 -O6,26 -E2,1 -z400,50 --trim-overlaps)
+    ///   hifi:inv         — hifi, for finding inversions (-A1 -B4 -O6,26 -E2,1 -z400,50 --trim-overlaps --no-rescue-join)
     ///   lr:hq / lr:hq-fast / map-ont / lr — accepted as aliases of dna
     ///   rna              — direct RNA vs a reference genome (spliced; minimap2 -x splice -uf -k14)
     ///   cdna             — cDNA vs a reference genome (spliced; minimap2 -x splice); alias: splice

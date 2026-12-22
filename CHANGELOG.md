@@ -7,7 +7,8 @@ records. Earlier entries quote the MD5 of the genome-wide HG001 sample's SAM out
 ## Unreleased
 
 **New: `-x hifi:inv`** (`Preset::HifiInv`), the `hifi` preset for structural-variant callers that
-look for inversions: `-A1 -B4 -O6,26 -E2,1 -z 400,50 --trim-overlaps`.
+look for inversions: `-A1 -B4 -O6,26 -E2,1 -z 400,50 --trim-overlaps
+--no-rescue-join`.
 
 **New: `--trim-overlaps`**, which trims supplementary alignments so that no read base is aligned
 twice, as pbmm2 does. A breakpoint inside a repeat is then placed once.
