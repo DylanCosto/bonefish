@@ -54,6 +54,7 @@ struct AlignArgs {
     /// Preset applied before other options (names ignore case):
     ///   dna / ont        — ONT reads (R10.4.1 or R9.4.1) vs a reference genome (default)
     ///   hifi             — PacBio HiFi reads vs a reference genome; alias: map-hifi
+    ///   hifi:inv         — hifi, for finding inversions (-A1 -B4 -O6,26 -E2,1 -z400,50 --trim-overlaps --no-rescue-join)
     ///   lr:hq / lr:hq-fast / map-ont / lr — accepted as aliases of dna
     ///   rna              — direct RNA vs a reference genome (spliced; minimap2 -x splice -uf -k14)
     ///   cdna             — cDNA vs a reference genome (spliced; minimap2 -x splice); alias: splice
@@ -275,6 +276,10 @@ struct AlignArgs {
     /// Use soft clipping for supplementary alignments
     #[arg(short = 'Y')]
     pub softclip: bool,
+
+    /// Trim supplementary alignments so that no read base is aligned twice, as pbmm2 does
+    #[arg(long)]
+    pub trim_overlaps: bool,
 
     /// Don't output base quality in SAM
     #[arg(short = 'Q')]
@@ -843,6 +848,8 @@ fn run(mut cli: AlignArgs, tui: Option<&Tui>) -> anyhow::Result<()> {
     if cli.hard_mask_level { opt.flags.insert(AlignFlags::HARD_MASK_LEVEL); }
     if cli.no_end_flt { opt.flags.insert(AlignFlags::NO_END_FLT); }
     if cli.softclip { opt.flags.insert(AlignFlags::SOFTCLIP); }
+    if cli.trim_overlaps { opt.filtering.trim_overlaps = true; }
+    if opt.filtering.trim_overlaps && cli.split_prefix.is_some() { anyhow::bail!(TRIM_NEEDS_ONE_PART); }
     if cli.no_qual { opt.flags.insert(AlignFlags::NO_QUAL); }
     if cli.long_cigar { opt.flags.insert(AlignFlags::LONG_CIGAR); }
     if cli.paf_no_hit { opt.flags.insert(AlignFlags::PAF_NO_HIT); }
@@ -1788,6 +1795,10 @@ fn map_one_part(
     Ok(total_stats)
 }
 
+/// The pieces of a read come together only when the parts are merged, without the sequences.
+const TRIM_NEEDS_ONE_PART: &str =
+    "--trim-overlaps (part of -x hifi:inv) needs the whole reference in one index part: use a larger -I and no --split-prefix";
+
 /// Map all queries against one index part, writing raw results to a split temp file.
 /// Used when --split-prefix is set for multi-part merge.
 fn map_one_part_split(
@@ -1798,6 +1809,7 @@ fn map_one_part_split(
     part_number: usize,  // 1-based
     split_writer: &mut std::io::BufWriter<std::fs::File>,
 ) -> anyhow::Result<AlignmentStats> {
+    if opt.filtering.trim_overlaps { anyhow::bail!(TRIM_NEEDS_ONE_PART); }
     use bonefish::align::pipeline::process_query;
     use bonefish::align::map::MapContext;
     let mid_occ_frac = run.mid_occ_frac;

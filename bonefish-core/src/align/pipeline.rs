@@ -26,7 +26,7 @@ use web_time::Instant;
 
 /// Encode ASCII base to 0-4 (A=0,C=1,G=2,T/U=3,N=4)
 #[inline]
-fn encode_nt4(b: u8) -> u8 {
+pub(crate) fn encode_nt4(b: u8) -> u8 {
     match b {
         b'A' | b'a' => 0,
         b'C' | b'c' => 1,
@@ -1339,7 +1339,9 @@ pub fn process_query(
     }
     let (regs, rep_len, stats, squeezed) = map_query(opt, mi, qname, qseq, map_ctx);
     let map_result = MapResult { regs, rep_len, stats, squeezed };
-    process_query_core(opt, mi, qseq, ctx, map_ctx, out, map_result)
+    let mut pq = process_query_core(opt, mi, qseq, ctx, map_ctx, out, map_result);
+    if opt.filtering.trim_overlaps { crate::align::trim::trim_query_overlaps(&mut pq, mi, qseq, out); }
+    pq
 }
 
 /// Compute per-read MAPQs from alignment results.

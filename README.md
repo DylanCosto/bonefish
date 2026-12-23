@@ -82,6 +82,7 @@ in a few minutes.
 |---|---|
 | `dna` (default; alias `ont`) | genomic DNA: R10.4.1 or R9.4.1, sup or hac, ultra-long (minimap2 `lr:hq`) |
 | `hifi` | PacBio HiFi genomic DNA (minimap2 `map-hifi`) |
+| `hifi:inv` | `hifi`, for structural-variant callers that look for inversions |
 | `rna` | direct RNA (minimap2 `splice -uf -k14`) |
 | `cdna` | cDNA (minimap2 `splice`) |
 | `tx` | RNA or cDNA to a transcriptome, for quantification with oarfish or NanoCount (minimap2 `map-ont -N 100`) |

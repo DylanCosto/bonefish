@@ -47,6 +47,8 @@ pub enum Preset {
     Tx,
     /// PacBio HiFi genomic DNA (minimap2 `-x map-hifi`).
     Hifi,
+    /// PacBio HiFi genomic DNA, aligned so that structural-variant callers find inversions.
+    HifiInv,
 }
 
 impl Preset {
@@ -59,6 +61,7 @@ impl Preset {
             Preset::SpliceHq => "splice:hq",
             Preset::Tx => "tx",
             Preset::Hifi => "hifi",
+            Preset::HifiInv => "hifi:inv",
         }
     }
 }
@@ -578,8 +581,8 @@ fn parse_cigar_string(s: &str) -> Vec<CigarOp> {
 // ---------------------------------------------------------------------------
 
 /// Apply a preset by string name, ignoring case: "dna" (alias "ont", and the minimap2 names
-/// "lr:hq", "lr:hq-fast", "map-ont", "lr"), "rna", "cdna", "splice" (= cdna), "splice:hq", "tx" or
-/// "hifi" (alias "map-hifi").
+/// "lr:hq", "lr:hq-fast", "map-ont", "lr"), "rna", "cdna", "splice" (= cdna), "splice:hq", "tx",
+/// "hifi" (alias "map-hifi") or "hifi:inv".
 ///
 /// This is the same function used by the CLI's `-x` flag. Modifies `opt`,
 /// `k` and `w` in place. Returns an error if the preset name
@@ -649,6 +652,21 @@ pub fn apply_preset_str(opt: &mut MapOptions, k: &mut usize, w: &mut usize, pres
             apply_preset_str(opt, k, w, "dna")?;
             opt.alignment.gap_cluster_realign = Some([1, 4, 6, 2, 26, 1]);
         },
+        // The hifi preset with the four things pbmm2 does that let a structural-variant caller find
+        // inversions: test for one where the score drops by 50 instead of 200 (shorter ones are
+        // otherwise aligned through as mismatches and small gaps); map-hifi scoring throughout,
+        // under which the pieces of a split read end at the breakpoint (under lr:hq scoring some
+        // run on past it); no read base aligned by two pieces, which places a breakpoint inside a
+        // repeat; and the long-join rescue without the --rescue-join shortcut, which overlooks a
+        // short chain lying in a gap of a longer one, so that piece of the read stays unaligned.
+        "hifi:inv" => {
+            apply_preset_str(opt, k, w, "hifi")?;
+            opt.alignment.zdrop_inv = 50;
+            opt.filtering.trim_overlaps = true;
+            opt.chaining.rescue_join = false;
+            let sc = &mut opt.scoring;
+            (sc.match_score, sc.mismatch_penalty, sc.gap_open, sc.gap_extend, sc.gap_open2, sc.gap_extend2) = (1, 4, 6, 2, 26, 1);
+        },
         // Spliced alignment of transcripts, as minimap2 2.30/2.31 `-x splice` (options.c): k15 w5,
         // both transcript strands tried (-ub) with splice-site flank scoring, introns up to 200 kb
         // (-G: chaining reference gap and bandwidth), cDNA-mode chaining, 2 kb query gap limit,
@@ -679,7 +697,7 @@ pub fn apply_preset_str(opt: &mut MapOptions, k: &mut usize, w: &mut usize, pres
             }
         },
         _ => {
-            return Err(format!("unrecognized preset '{}' (dna or ont, the default; hifi; rna; cdna; splice:hq; tx)", preset));
+            return Err(format!("unrecognized preset '{}' (dna or ont, the default; hifi; hifi:inv; rna; cdna; splice:hq; tx)", preset));
         }
     }
     finalize_options(opt, *k);
@@ -1124,7 +1142,7 @@ mod tests {
 
     #[test]
     fn test_preset_as_str_roundtrip() {
-        let presets = [Preset::Dna, Preset::Rna, Preset::Cdna, Preset::SpliceHq, Preset::Tx, Preset::Hifi];
+        let presets = [Preset::Dna, Preset::Rna, Preset::Cdna, Preset::SpliceHq, Preset::Tx, Preset::Hifi, Preset::HifiInv];
         for p in &presets {
             let s = p.as_str();
             assert!(!s.is_empty(), "preset {:?} should have a string form", p);
@@ -1132,6 +1150,74 @@ mod tests {
             let (mut k, mut w) = (15, 10);
             assert!(apply_preset_str(&mut opt, &mut k, &mut w, s).is_ok(), "preset {:?} should apply", p);
         }
+    }
+
+    /// Short inversions with no other difference, as in a HiFi read: `hifi` aligns straight
+    /// through them, `hifi:inv` gives the inverted piece an alignment of its own.
+    #[test]
+    fn hifi_inv_splits_short_inversions() {
+        let mut state: u64 = 7;
+        let genome: Vec<u8> = (0..40_000)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                b"ACGT"[(state >> 33) as usize % 4]
+            })
+            .collect();
+        let read = |inverted: usize| -> Vec<u8> {
+            let mut read = genome.clone();
+            read[20_000..20_000 + inverted].reverse();
+            for base in &mut read[20_000..20_000 + inverted] {
+                *base = match *base { b'A' => b'T', b'C' => b'G', b'G' => b'C', _ => b'A' };
+            }
+            read[12_000..28_000].to_vec()
+        };
+        // The strands of a read's pieces along the reference.
+        let strands = |preset: Preset, inverted: usize| -> String {
+            let aligner = Aligner::from_seqs(vec![("sim".to_string(), genome.clone())], preset);
+            let result = aligner.map_seq("read", &read(inverted));
+            let mut pieces: Vec<_> = result.mappings.iter().map(|m| (m.target_start, m.strand)).collect();
+            pieces.sort_by_key(|p| p.0);
+            pieces.iter().map(|p| if p.1 == Strand::Forward { '+' } else { '-' }).collect()
+        };
+        for inverted in [101, 150] {
+            assert_eq!(strands(Preset::Hifi, inverted), "+", "hifi, {inverted} bp");
+            assert_eq!(strands(Preset::HifiInv, inverted), "+-+", "hifi:inv, {inverted} bp");
+        }
+        // The inverted piece must score 80 (`min_dp_max`), one per base under hifi:inv's scoring.
+        assert_eq!(strands(Preset::HifiInv, 60), "+", "hifi:inv, 60 bp");
+        // Longer ones both split; a read without one stays whole.
+        for preset in [Preset::Hifi, Preset::HifiInv] {
+            assert_eq!(strands(preset, 400), "+-+", "{preset:?}, 400 bp");
+            assert_eq!(strands(preset, 0), "+", "{preset:?}, no inversion");
+        }
+    }
+
+    /// A read with a deletion, 1.5 kb of matching sequence, then a short inversion beside an
+    /// insertion. The first pass chains straight past the 1.5 kb, whose own chain lies in the gap.
+    #[test]
+    fn hifi_inv_aligns_a_piece_inside_a_chain_gap() {
+        let mut state: u64 = 11;
+        let mut dna = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    b"ACGT"[(state >> 33) as usize % 4]
+                })
+                .collect()
+        };
+        let (genome, inserted) = (dna(40_000), dna(620));
+        let inversion: Vec<u8> = genome[18_880..19_200].iter().rev()
+            .map(|b| match b { b'A' => b'T', b'C' => b'G', b'G' => b'C', _ => b'A' })
+            .collect();
+        let read = [&genome[10_000..17_000], &genome[17_420..18_880], &inversion, &inserted, &genome[19_200..27_000]].concat();
+        let has_piece = |rescue_join: bool| {
+            let mut aligner = Aligner::from_seqs(vec![("sim".to_string(), genome.clone())], Preset::HifiInv);
+            aligner.options_mut().chaining.rescue_join = rescue_join;
+            let result = aligner.map_seq("read", &read);
+            result.mappings.iter().any(|m| m.strand == Strand::Forward && m.target_start.abs_diff(17_420) < 30 && m.target_end.abs_diff(18_880) < 30)
+        };
+        assert!(!has_piece(true), "the shortcut misses the piece, or this test no longer covers it");
+        assert!(has_piece(false), "hifi:inv aligns the piece");
     }
 
     #[test]
@@ -1160,6 +1246,20 @@ mod tests {
         assert!(hifi.0.contains("gap_cluster_realign: Some([1, 4, 6, 2, 26, 1])"));
         assert_eq!(hifi.0.replace("gap_cluster_realign: Some([1, 4, 6, 2, 26, 1])", "gap_cluster_realign: None"), dna.0);
         assert_eq!(apply("map-hifi").unwrap(), hifi);
+        // hifi:inv: only the inversion z-drop, the scoring, the trimming and the rescue rule differ.
+        let inv = apply("hifi:inv").unwrap();
+        let mut as_hifi = inv.0;
+        for (inv_value, hifi_value) in [
+            ("zdrop_inv: 50,", "zdrop_inv: 200,"),
+            ("trim_overlaps: true", "trim_overlaps: false"),
+            ("rescue_join: false", "rescue_join: true"),
+            ("match_score: 1, mismatch_penalty: 4, gap_open: 6, gap_extend: 2, gap_open2: 26, gap_extend2: 1,",
+             "match_score: 2, mismatch_penalty: 4, gap_open: 4, gap_extend: 2, gap_open2: 24, gap_extend2: 1,"),
+        ] {
+            assert!(as_hifi.contains(inv_value), "hifi:inv sets {inv_value}");
+            as_hifi = as_hifi.replace(inv_value, hifi_value);
+        }
+        assert_eq!((as_hifi, inv.1, inv.2), hifi);
         // Spliced presets (minimap2 -x splice; rna adds -uf -k14), with splice as a cdna alias.
         let cdna = apply("cdna").unwrap();
         assert_eq!((cdna.1, cdna.2), (15, 5));
