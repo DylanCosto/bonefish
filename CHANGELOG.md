@@ -4,16 +4,15 @@ Each release's binaries and full notes are on the
 [releases page](https://github.com/DylanCosto/bonefish/releases). "Output" means the alignment
 records. Earlier entries quote the MD5 of the genome-wide HG001 sample's SAM output, `@PG` lines removed.
 
-## Unreleased
+## v0.6.0 (2026-12-23)
 
-**New: `-x hifi:inv`** (`Preset::HifiInv`), the `hifi` preset for structural-variant callers that
-look for inversions: `-A1 -B4 -O6,26 -E2,1 -z 400,50 --trim-overlaps
---no-rescue-join`.
-
-**New: `--trim-overlaps`**, which trims supplementary alignments so that no read base is aligned
-twice, as pbmm2 does. A breakpoint inside a repeat is then placed once.
-
-The output of every other preset is unchanged.
+- New preset `-x hifi:inv` (`Preset::HifiInv`): `hifi` for structural-variant callers that look for
+  inversions. It is `hifi` with `-A1 -B4 -O6,26 -E2,1 -z 400,50 --trim-overlaps --no-rescue-join`.
+  Inversions under about 100 bases can still be missed.
+- New option `--trim-overlaps`: trims supplementary alignments so that no read base is aligned
+  twice, as pbmm2 does. A breakpoint inside a repeat is then placed once. It cannot be combined
+  with `--split-prefix`.
+- The output of every other preset is unchanged.
 
 ## v0.5.3 (2026-12-11)
 
