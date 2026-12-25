@@ -1764,38 +1764,46 @@ fn tail_indel_shift(q: &[u8], t: &[u8], qs: usize, ts: usize, min_shift: i32, ma
     if qw.len() < K + 20 || tw.len() < K + 20 {
         return false;
     }
-    let mask: u32 = (1u32 << (2 * K)) - 1;
-    let kmers = |s: &[u8]| -> Vec<(usize, u32)> {
-        let mut out = Vec::with_capacity(s.len());
-        let (mut h, mut l) = (0u32, 0usize);
-        for (i, &c) in s.iter().enumerate() {
-            if c > 3 { l = 0; h = 0; continue; }
-            h = ((h << 2) | c as u32) & mask;
-            l += 1;
-            if l >= K { out.push((i + 1 - K, h)); }
-        }
-        out
-    };
-    let mut index: std::collections::HashMap<u32, Vec<i32>> = std::collections::HashMap::new();
-    for (j, h) in kmers(tw) {
-        index.entry(h).or_default().push(j as i32);
-    }
-    let nb = (2 * max_shift as usize) / 8 + 2;
-    let mut buckets = vec![0u16; nb];
-    for (i, h) in kmers(qw).into_iter().take_while(|&(i, _)| i < TAIL) {
-        if let Some(js) = index.get(&h) {
-            if js.len() > MAX_OCC { continue; }   // repeat k-mer: no positional information
-            for &j in js {
-                let d = j - i as i32;
-                if d.abs() <= max_shift {
-                    buckets[((d + max_shift) / 8) as usize] += 1;
-                }
+    // This runs after every z-dropped extension, mostly on unrelated sequence: a bit set of the
+    // read's k-mers leaves only the few target k-mers that can matter to sort and look up.
+    const BITS: usize = 14;
+    let bit = |h: u32| (h.wrapping_mul(0x9E37_79B1) >> (32 - BITS)) as usize;
+    let mut wanted = [0u64; (1 << BITS) / 64];
+    for_each_kmer::<K>(&qw[..qw.len().min(TAIL + K - 1)], |_, h| wanted[bit(h) / 64] |= 1 << (bit(h) % 64));
+    let mut hits: Vec<(u32, u32)> = Vec::new();
+    for_each_kmer::<K>(tw, |j, h| {
+        if wanted[bit(h) / 64] >> (bit(h) % 64) & 1 != 0 { hits.push((h, j as u32)); }
+    });
+    hits.sort_unstable();
+    let mut buckets = vec![0u16; (2 * max_shift as usize) / 8 + 2];
+    for_each_kmer::<K>(&qw[..qw.len().min(TAIL + K - 1)], |i, h| {
+        let js = &hits[hits.partition_point(|x| x.0 < h)..];
+        let n = js.iter().take(MAX_OCC + 1).take_while(|x| x.0 == h).count();
+        if n > MAX_OCC { return; }   // repeat k-mer: no positional information
+        for &(_, j) in &js[..n] {
+            let d = j as i32 - i as i32;
+            if d.abs() <= max_shift {
+                buckets[((d + max_shift) / 8) as usize] += 1;
             }
         }
-    }
+    });
     let (best, cnt) = buckets.iter().enumerate().max_by_key(|&(_, &c)| c).map(|(b, &c)| (b, c)).unwrap();
     let d = (best as i32) * 8 + 4 - max_shift;
     cnt >= 4 && d.abs() > min_shift
+}
+
+/// Calls `each` with the start and the 2-bit code of every `K`-mer (at most 16 bases) of `s`
+/// without an ambiguous base.
+#[inline(always)]
+fn for_each_kmer<const K: usize>(s: &[u8], mut each: impl FnMut(usize, u32)) {
+    let mask = u32::MAX >> (32 - 2 * K);
+    let (mut h, mut l) = (0u32, 0usize);
+    for (i, &c) in s.iter().enumerate() {
+        if c > 3 { l = 0; h = 0; continue; }
+        h = ((h << 2) | c as u32) & mask;
+        l += 1;
+        if l >= K { each(i + 1 - K, h); }
+    }
 }
 
 /// Compute left extension boundary (rs0, qs0) for non-SR mode.
@@ -2582,6 +2590,86 @@ fn write_indel_ds(out: &mut String, len: usize, seq: &[u8], ll: usize, lr: usize
             }
             out.push(']');
         }
+    }
+}
+
+#[cfg(test)]
+mod tail_shift_tests {
+    use super::*;
+
+    /// `tail_indel_shift` as it was up to 0.6.0: every target k-mer in a hash map.
+    fn with_hash_map(q: &[u8], t: &[u8], qs: usize, ts: usize, min_shift: i32, max_shift: i32) -> bool {
+        const K: usize = 15;
+        const TAIL: usize = 400;
+        const MAX_OCC: usize = 8;
+        if qs >= q.len() || ts >= t.len() {
+            return false;
+        }
+        let span = TAIL + max_shift as usize;
+        let qw = &q[qs..q.len().min(qs + span)];
+        let tw = &t[ts..t.len().min(ts + span)];
+        if qw.len() < K + 20 || tw.len() < K + 20 {
+            return false;
+        }
+        let mask: u32 = (1u32 << (2 * K)) - 1;
+        let kmers = |s: &[u8]| -> Vec<(usize, u32)> {
+            let mut out = Vec::with_capacity(s.len());
+            let (mut h, mut l) = (0u32, 0usize);
+            for (i, &c) in s.iter().enumerate() {
+                if c > 3 { l = 0; h = 0; continue; }
+                h = ((h << 2) | c as u32) & mask;
+                l += 1;
+                if l >= K { out.push((i + 1 - K, h)); }
+            }
+            out
+        };
+        let mut index: std::collections::HashMap<u32, Vec<i32>> = std::collections::HashMap::new();
+        for (j, h) in kmers(tw) {
+            index.entry(h).or_default().push(j as i32);
+        }
+        let nb = (2 * max_shift as usize) / 8 + 2;
+        let mut buckets = vec![0u16; nb];
+        for (i, h) in kmers(qw).into_iter().take_while(|&(i, _)| i < TAIL) {
+            if let Some(js) = index.get(&h) {
+                if js.len() > MAX_OCC { continue; }   // repeat k-mer: no positional information
+                for &j in js {
+                    let d = j - i as i32;
+                    if d.abs() <= max_shift {
+                        buckets[((d + max_shift) / 8) as usize] += 1;
+                    }
+                }
+            }
+        }
+        let (best, cnt) = buckets.iter().enumerate().max_by_key(|&(_, &c)| c).map(|(b, &c)| (b, c)).unwrap();
+        let d = (best as i32) * 8 + 4 - max_shift;
+        cnt >= 4 && d.abs() > min_shift
+    }
+
+    #[test]
+    fn equals_the_hash_map_of_all_kmers() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = move |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 20) as usize % n };
+        let mut found = [0; 2];
+        for round in 0..6000 {
+            // Target: random, or a tandem repeat of some period; read: a copy with a shift, changes and some N.
+            let period = [usize::MAX, usize::MAX, 1, 3, 40, 90, 200][next(7)];
+            let mut t: Vec<u8> = Vec::new();
+            for i in 0..30 + next(2200) {
+                t.push(if i >= period && next(50) > 0 { t[i - period] } else { next(4) as u8 });
+            }
+            let shift = next(t.len());
+            let mut q: Vec<u8> = if next(4) == 0 { (0..t.len()).map(|_| next(4) as u8).collect() } else { t[shift..].to_vec() };
+            for _ in 0..next(1 + q.len() / 8) {
+                let at = next(q.len());
+                q[at] = next(5) as u8;
+            }
+            let (qs, ts) = (next(q.len() + 2).min(next(q.len() + 2)), next(200));
+            let (min_shift, max_shift) = ([32, 150][next(2)], [751, 300, 40][next(3)]);
+            let new = tail_indel_shift(&q, &t, qs, ts, min_shift, max_shift);
+            assert_eq!(new, with_hash_map(&q, &t, qs, ts, min_shift, max_shift), "round {round}");
+            found[usize::from(new)] += 1;
+        }
+        assert!(found[0] > 500 && found[1] > 500, "both answers occur: {found:?}");
     }
 }
 
