@@ -1585,7 +1585,10 @@ unsafe fn bucket_head16(list: *const u32, n: usize) -> __m512i { unsafe {
     let raw = _mm512_mask_loadu_epi32(_mm512_set1_epi32(-1), mask, list.add(n - count).cast());
     let lanes = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
     let order = _mm512_sub_epi32(_mm512_set1_epi32(count as i32 - 1), lanes);
-    _mm512_mask_permutexvar_epi32(_mm512_set1_epi32(-1), mask, order, raw)
+    // From lane `count` on, the index wraps to one of the lanes of `raw` that are -1 already.
+    // The permute must not be masked: some compilers then merge it with the load into one
+    // `vpermd` from memory, which reads all 64 bytes, past the end of the list.
+    _mm512_permutexvar_epi32(order, raw)
 }}
 
 /// The sixteen largest lanes of two descending vectors, descending (bitonic merge).

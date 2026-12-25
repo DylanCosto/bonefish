@@ -37,7 +37,7 @@ thiserror = "2"
 anyhow = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-zflate = "1.0.0"
+zflate = "1.2.0"
 memmap2 = "0.9"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

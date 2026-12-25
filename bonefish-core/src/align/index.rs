@@ -201,6 +201,33 @@ pub struct IndexBuilder {
     minis_scratch: Vec<Minimizer>,
 }
 
+/// Pack `seqs`, whose places in the global 4-bit buffer are in `metas` (one after the other).
+fn pack_sequences(packed: &mut [u32], seqs: &[Vec<u8>], metas: &[TargetSequence]) {
+    /// Words per task.
+    const TASK: usize = 1 << 17;
+    let (Some(first), Some(last)) = (metas.first(), metas.last()) else { return };
+    let word0 = first.offset as usize / 8;
+    let end = (last.offset as usize + last.len).div_ceil(8);
+    // Whole words per task, as neighbouring sequences may share one.
+    let pack = |(t, words): (usize, &mut [u32])| {
+        let start = (word0 + t * TASK) * 8;
+        let stop = start + words.len() * 8;
+        for (seq, meta) in seqs.iter().zip(metas) {
+            let off = meta.offset as usize;
+            let (from, to) = (off.max(start), (off + meta.len).min(stop));
+            if from >= to { continue; }
+            for (gpos, &b) in (from..to).zip(&seq[from - off..to - off]) {
+                words[(gpos - start) >> 3] |= NT4_TABLE[b as usize] << (((gpos & 7) << 2) as u32);
+            }
+        }
+    };
+    let words = &mut packed[word0..end];
+    #[cfg(feature = "parallel")]
+    words.par_chunks_mut(TASK).enumerate().for_each(pack);
+    #[cfg(not(feature = "parallel"))]
+    words.chunks_mut(TASK).enumerate().for_each(pack);
+}
+
 impl IndexBuilder {
     pub fn new(w: usize, k: usize, max_occ: usize) -> Self {
         let bucket_bits = 10u32.min((2 * k) as u32);
@@ -805,56 +832,43 @@ impl Index {
         let mut packed = vec![0u32; n_u32];
         let mut buckets: Vec<Vec<(u64, u64)>> = vec![Vec::new(); n_buckets];
 
-        // Process sequences in chunks: drain a chunk, pack sequentially,
-        // parallel-sketch into per-sequence minimizer Vecs, sequential
-        // distribute into global buckets, drop the chunk. Bounds peak memory
+        // Process sequences in chunks: drain a chunk, pack it, sketch each sequence into buckets of
+        // its own, append those to the global buckets, drop the chunk. Bounds peak memory
         // to roughly chunk_seqs + chunk_minimizers + global_buckets.
         const CHUNK_SIZE: usize = 32;
         let mut rid_offset = 0usize;
         while !seq_data.is_empty() {
             let take_n = CHUNK_SIZE.min(seq_data.len());
             let chunk: Vec<Vec<u8>> = seq_data.drain(..take_n).collect();
+            let metas = &idx.seqs[rid_offset..rid_offset + take_n];
 
-            // Pack chunk sequentially. Adjacent sequences may share u32s at byte
-            // boundaries, so concurrent read-modify-write would race.
-            for (i, seq) in chunk.iter().enumerate() {
-                let rid = rid_offset + i;
-                let goff = idx.seqs[rid].offset as usize;
-                for (j, &b) in seq.iter().enumerate() {
-                    let gpos = goff + j;
-                    packed[gpos >> 3] |= NT4_TABLE[b as usize] << (((gpos & 7) << 2) as u32);
-                }
-            }
+            pack_sequences(&mut packed, &chunk, metas);
 
-            // Parallel-sketch each sequence into its own minimizer Vec.
-            #[cfg(feature = "parallel")]
-            let chunk_minis: Vec<Vec<crate::align::sketch::Minimizer>> = chunk.par_iter().enumerate()
-                .map(|(i, ascii)| {
-                    let rid = rid_offset + i;
-                    let len = idx.seqs[rid].len;
-                    let mut m = Vec::new();
-                    sketch_sequence(ascii, len, w, k, rid, &mut m);
-                    m
-                })
-                .collect();
-            #[cfg(not(feature = "parallel"))]
-            let chunk_minis: Vec<Vec<crate::align::sketch::Minimizer>> = chunk.iter().enumerate()
-                .map(|(i, ascii)| {
-                    let rid = rid_offset + i;
-                    let len = idx.seqs[rid].len;
-                    let mut m = Vec::new();
-                    sketch_sequence(ascii, len, w, k, rid, &mut m);
-                    m
-                })
-                .collect();
-
-            // Distribute minimizers into global buckets sequentially.
-            for minis in chunk_minis {
+            let sketch = |(i, ascii): (usize, &Vec<u8>)| {
+                let mut minis = Vec::new();
+                sketch_sequence(ascii, ascii.len(), w, k, rid_offset + i, &mut minis);
+                let mut counts = vec![0usize; n_buckets];
+                for m in &minis { counts[(m.x >> 8 & mask) as usize] += 1; }
+                let mut parts: Vec<Vec<(u64, u64)>> = counts.into_iter().map(Vec::with_capacity).collect();
                 for m in minis {
                     let hash = m.x >> 8;
-                    buckets[(hash & mask) as usize].push((hash, m.y));
+                    parts[(hash & mask) as usize].push((hash, m.y));
                 }
-            }
+                parts
+            };
+            #[cfg(feature = "parallel")]
+            let chunk_parts: Vec<Vec<Vec<(u64, u64)>>> = chunk.par_iter().enumerate().map(sketch).collect();
+            #[cfg(not(feature = "parallel"))]
+            let chunk_parts: Vec<Vec<Vec<(u64, u64)>>> = chunk.iter().enumerate().map(sketch).collect();
+
+            let gather = |(b, bucket): (usize, &mut Vec<(u64, u64)>)| {
+                bucket.reserve_exact(chunk_parts.iter().map(|p| p[b].len()).sum());
+                for parts in &chunk_parts { bucket.extend_from_slice(&parts[b]); }
+            };
+            #[cfg(feature = "parallel")]
+            buckets.par_iter_mut().enumerate().for_each(gather);
+            #[cfg(not(feature = "parallel"))]
+            buckets.iter_mut().enumerate().for_each(gather);
 
             rid_offset += take_n;
         }

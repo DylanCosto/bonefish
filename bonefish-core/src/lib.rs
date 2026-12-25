@@ -2,6 +2,8 @@ pub mod align;
 pub mod api;
 pub mod fasta;
 #[cfg(not(target_arch = "wasm32"))]
+mod run_codec;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod sorted_bam;
 
 // Convenience re-exports for library users

@@ -12,6 +12,8 @@ use serde::{Serialize, Deserialize, Serializer, Deserializer};
 use serde::de::SeqAccess;
 use super::index::SeedLookup;
 use super::index_storage::Storage;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 /// Multiplier that maps a hash suffix to its sort/probe key. Odd, so the map is a bijection
 /// on u64 (the key is recoverable with [`MIX_INV`]); the product's high bits are well mixed.
@@ -221,41 +223,60 @@ impl BucketHashLookup {
         Self::from_builder(bucket_bits, tb, positions)
     }
 
-    /// Build from pre-distributed, pre-sorted bucket data (consumed bucket by bucket so the
+    /// Build from pre-distributed, pre-sorted bucket data (consumed group by group so the
     /// source entries are freed as the tables are laid out).
     pub fn build(bucket_bits: u32, sorted_buckets: &mut [Vec<(u64, u64)>], max_occ: usize) -> Self {
-        let mut total_positions = 0usize;
-        for b in sorted_buckets.iter() {
-            let mut i = 0;
-            while i < b.len() {
-                let h = b[i].0;
-                let start = i;
-                while i < b.len() && b[i].0 == h { i += 1; }
-                if max_occ < usize::MAX && (i - start) > max_occ { continue; }
-                total_positions += i - start;
-            }
-        }
+        /// Buckets laid out at a time.
+        const GROUP: usize = 64;
+        let kept = |b: &Vec<(u64, u64)>| -> (usize, usize) {
+            b.chunk_by(|x, y| x.0 == y.0).filter(|g| g.len() <= max_occ).fold((0, 0), |(n, p), g| (n + 1, p + g.len()))
+        };
+        #[cfg(feature = "parallel")]
+        let sizes: Vec<(usize, usize)> = sorted_buckets.par_iter().map(kept).collect();
+        #[cfg(not(feature = "parallel"))]
+        let sizes: Vec<(usize, usize)> = sorted_buckets.iter().map(kept).collect();
+        let n_hashes: usize = sizes.iter().map(|s| s.0).sum();
+        let n_positions: usize = sizes.iter().map(|s| s.1).sum();
 
-        let mut positions: Vec<u64> = Vec::with_capacity(total_positions);
-        let mut tb = TableBuilder::default();
-        for bucket_entries in sorted_buckets.iter_mut() {
-            let b = std::mem::take(bucket_entries);
+        // One bucket's positions (to `out`) and table region; `first` is where `out` starts in the
+        // positions array.
+        let lay_out = |(bucket, out, first): (&mut Vec<(u64, u64)>, &mut [u64], usize)| -> (u64, Vec<Slot>) {
+            let b = std::mem::take(bucket);
             let mut entries = Vec::new();
-            let mut i = 0;
-            while i < b.len() {
-                let h = b[i].0;
-                let start = i;
-                while i < b.len() && b[i].0 == h { i += 1; }
-                let count = i - start;
-                if max_occ < usize::MAX && count > max_occ { continue; }
-                let offset = positions.len() as u64;
-                positions.extend(b[start..i].iter().map(|e| e.1));
-                entries.push((h >> bucket_bits, (offset << 32) | count as u64));
+            let mut at = 0;
+            for g in b.chunk_by(|x, y| x.0 == y.0).filter(|g| g.len() <= max_occ) {
+                for (o, e) in out[at..at + g.len()].iter_mut().zip(g) { *o = e.1; }
+                entries.push(((g[0].0 >> bucket_bits).wrapping_mul(MIX), ((first + at) as u64) << 32 | g.len() as u64));
+                at += g.len();
             }
-            tb.push(entries);
-        }
+            drop(b);
+            layout_region(entries)
+        };
 
-        Self::from_builder(bucket_bits, tb, positions)
+        let mut positions = vec![0u64; n_positions];
+        let mut hdrs: Vec<BucketHdr> = Vec::with_capacity(sorted_buckets.len());
+        // Regions take 4/3 slots per entry, a sentinel and rarely some overflow.
+        let mut slots: Vec<Slot> = Vec::with_capacity(n_hashes + n_hashes / 3 + 16 * sorted_buckets.len());
+        let (mut rest, mut first) = (&mut positions[..], 0);
+        let mut ready: Vec<(u64, Vec<Slot>)> = Vec::new();
+        for (group, sizes) in sorted_buckets.chunks_mut(GROUP).zip(sizes.chunks(GROUP)) {
+            let mut jobs = Vec::with_capacity(GROUP);
+            for (b, &(_, n)) in group.iter_mut().zip(sizes) {
+                let (out, tail) = std::mem::take(&mut rest).split_at_mut(n);
+                rest = tail;
+                jobs.push((b, out, first));
+                first += n;
+            }
+            // The previous group's regions are copied to the table while this group's are laid out.
+            let previous = std::mem::take(&mut ready);
+            let append = || for r in previous { TableBuilder::append(&mut hdrs, &mut slots, r); };
+            #[cfg(feature = "parallel")]
+            { ready = rayon::join(|| jobs.into_par_iter().map(lay_out).collect(), append).0; }
+            #[cfg(not(feature = "parallel"))]
+            { append(); ready = jobs.into_iter().map(lay_out).collect(); }
+        }
+        for r in ready { TableBuilder::append(&mut hdrs, &mut slots, r); }
+        Self { bucket_bits, hdrs: hdrs.into(), slots: slots.into(), positions: positions.into(), count_hist: None }
     }
 
     /// Raw arrays, for writing a raw (mappable) index file.
