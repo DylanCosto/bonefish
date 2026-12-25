@@ -3,24 +3,29 @@
 //!
 //! The mapper's SAM text is parsed into BAM records as it is written (one writer thread; parsing
 //! is cheap next to compression). Records collect in a memory batch. A full batch is sorted and
-//! handed to a background thread that writes it as a temporary run, in chunks compressed with
-//! DEFLATE level 1 (a private format, much cheaper than the BGZF level 6 that samtools uses for
-//! its temporary files), while the next batch fills. After the last read, the runs and the last
+//! handed to a background thread that writes it as a temporary run, in chunks of a private format
+//! ([`crate::run_codec`], much cheaper than the BGZF level 6 that samtools uses for its temporary
+//! files), while the next batch fills. After the last read, the runs and the last
 //! batch are merged and written as BGZF blocks compressed in parallel, and the BAI index is built
-//! from the block offsets as they are written.
+//! from the block offsets as they are written. One pool of threads reads and decompresses the runs,
+//! further ahead in the runs the merge is taking records from: reads that arrive nearly in
+//! coordinate order (an aligned file mapped again) give runs that are merged one after the other.
 //!
 //! Order is samtools sort's coordinate order: reference id (unmapped records last), position, then
 //! reverse strand after forward, ties in input order. Records are encoded as htslib's `sam_parse1`
 //! does (smallest integer type for `i` tags, CIGARs over 65535 operations in a `CG` tag), so
 //! `samtools view` of the result equals that of `bonefish -a | samtools sort` record for record.
 
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::cmp::Reverse;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+
+use crate::run_codec::{Packer, Unpacker};
 
 /// Uncompressed size limit of a BGZF block (htslib's BGZF_BLOCK_SIZE).
 const BLOCK: usize = 0xff00;
@@ -28,6 +33,8 @@ const BLOCK: usize = 0xff00;
 const RUN_CHUNK: usize = 4 << 20;
 /// BGZF blocks per compression job in the final merge.
 const BLOCKS_PER_JOB: usize = 64;
+/// Most chunks of one run read ahead of the merge.
+const MAX_AHEAD: usize = 64;
 
 pub struct SortConfig {
     /// Memory for record batches (two are alive at a time: one filling, one being spilled).
@@ -70,12 +77,15 @@ pub struct SortedBamWriter {
     header_done: bool,
     batch: Batch,
     spill_tx: Option<SyncSender<(Batch, PathBuf)>>,
-    /// Batches back from the spill thread (to reuse their buffers); `false`: spill aborted.
-    back_rx: Receiver<(Batch, bool)>,
+    /// Batches back from the spill thread (to reuse their buffers), in spill order, with the
+    /// chunks of the finished run; `None`: spill aborted.
+    back_rx: Receiver<(Batch, Option<Vec<RunChunk>>)>,
     /// Set by `finish`: abandon a spill in progress, its batch is merged from memory instead.
-    abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    abort: Arc<std::sync::atomic::AtomicBool>,
     spill_thread: Option<JoinHandle<io::Result<()>>>,
     runs: Vec<PathBuf>,
+    /// The chunks of each run that is back from the spill thread.
+    run_chunks: Vec<Vec<RunChunk>>,
     spilled_records: u64,
     scratch: Vec<u32>,
 }
@@ -98,14 +108,14 @@ impl SortedBamWriter {
         File::create(out_path)?;
         // Rendezvous: at most one batch filling and one being spilled.
         let (tx, rx) = mpsc::sync_channel::<(Batch, PathBuf)>(0);
-        let (back_tx, back_rx) = mpsc::channel::<(Batch, bool)>();
-        let abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (back_tx, back_rx) = mpsc::channel();
+        let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let spill_threads = (cfg.threads / 4).max(1);
         let ab = abort.clone();
         let spill_thread = std::thread::Builder::new().name("sort-spill".into()).spawn(move || -> io::Result<()> {
             while let Ok((batch, path)) = rx.recv() {
                 let done = write_run(&batch, &path, spill_threads, &ab)?;
-                if !done { let _ = std::fs::remove_file(&path); }
+                if done.is_none() { let _ = std::fs::remove_file(&path); }
                 if back_tx.send((batch, done)).is_err() { break; }
             }
             Ok(())
@@ -113,7 +123,7 @@ impl SortedBamWriter {
         Ok(SortedBamWriter {
             cfg, out_path: out_path.to_string(), partial: Vec::new(), header: String::new(),
             name2tid: HashMap::new(), refs: Vec::new(), header_done: false, batch: Batch::default(),
-            spill_tx: Some(tx), back_rx, abort, spill_thread: Some(spill_thread), runs: Vec::new(), spilled_records: 0, scratch: Vec::new(),
+            spill_tx: Some(tx), back_rx, abort, spill_thread: Some(spill_thread), runs: Vec::new(), run_chunks: Vec::new(), spilled_records: 0, scratch: Vec::new(),
         })
     }
 
@@ -155,7 +165,7 @@ impl SortedBamWriter {
     fn spill(&mut self) -> io::Result<()> {
         // Next batch: reuse a spilled batch's buffers if one is back (no 2 GB regrowth).
         let next = match self.back_rx.try_recv() {
-            Ok((mut b, _)) => { b.data.clear(); b.ents.clear(); b }
+            Ok((mut b, chunks)) => { self.run_chunks.extend(chunks); b.data.clear(); b.ents.clear(); b }
             Err(_) => Batch { data: Vec::with_capacity(self.batch.data.capacity()), ents: Vec::with_capacity(self.batch.ents.capacity()) },
         };
         let mut b = std::mem::replace(&mut self.batch, next);
@@ -198,9 +208,12 @@ impl SortedBamWriter {
         self.join_spill()?;
         let mut mem_batches: Vec<Batch> = Vec::new();
         while let Ok((b, done)) = self.back_rx.try_recv() {
-            if !done {
-                self.runs.pop(); // the abandoned run was the last one started
-                mem_batches.push(b);
+            match done {
+                Some(chunks) => self.run_chunks.push(chunks),
+                None => {
+                    self.runs.pop(); // the abandoned run was the last one started
+                    mem_batches.push(b);
+                }
             }
         }
         let t1 = std::time::Instant::now();
@@ -209,7 +222,7 @@ impl SortedBamWriter {
         progress(BamProgress::Writing { done: 0, total });
         last.sort();
         mem_batches.push(last);
-        let res = merge_and_write(&self.out_path, &self.header, &self.refs, &self.runs, mem_batches, &self.cfg, Progress { total, report: progress });
+        let res = merge_and_write(&self.out_path, &self.header, &self.refs, (&self.runs, &self.run_chunks), mem_batches, &self.cfg, Progress { total, report: progress });
         if std::env::var_os("BONEFISH_SORT_TIMING").is_some() {
             eprintln!("[sort] wait for last spill {:.2}s, merge+write {:.2}s, {} runs", (t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64(), self.runs.len());
         }
@@ -255,10 +268,6 @@ impl Write for SharedSink {
     }
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
-
-struct Guard<F: FnMut()>(F);
-impl<F: FnMut()> Drop for Guard<F> { fn drop(&mut self) { (self.0)() } }
-fn scopeguard<F: FnMut()>(f: F) -> Guard<F> { Guard(f) }
 
 fn bad(msg: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, msg.to_string()) }
 
@@ -492,8 +501,14 @@ fn encode_aux(tag: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
 
 // ───────────────────────── temporary runs ─────────────────────────
 
-/// Write a sorted batch as a run: chunks of whole records, each `[raw_len u32][comp_len u32][deflate]`.
-/// Returns false (file incomplete) if `abort` was set meanwhile.
+/// One compressed chunk of a run, holding whole records.
+struct RunChunk {
+    /// Where the chunk starts in the run's file.
+    off: u64,
+    comp_len: usize,
+    raw_len: usize,
+}
+
 /// Read-locked while a temporary run file is created; [`stop_new_runs`] write-locks it.
 static NEW_RUNS: std::sync::RwLock<bool> = std::sync::RwLock::new(true);
 
@@ -512,17 +527,21 @@ fn create_run(path: &PathBuf) -> io::Result<File> {
     File::create(path)
 }
 
-fn write_run(b: &Batch, path: &PathBuf, threads: usize, abort: &std::sync::atomic::AtomicBool) -> io::Result<bool> {
+/// Write a sorted batch as a run of packed chunks and return where they are, or None
+/// (file incomplete) if `abort` was set meanwhile.
+fn write_run(b: &Batch, path: &PathBuf, threads: usize, abort: &std::sync::atomic::AtomicBool) -> io::Result<Option<Vec<RunChunk>>> {
     let mut w = BufWriter::with_capacity(1 << 20, create_run(path)?);
+    let mut chunks: Vec<RunChunk> = Vec::new();
+    let mut off = 0u64;
     let mut group: Vec<Vec<u8>> = Vec::new();
     let mut cur = Vec::with_capacity(RUN_CHUNK + 65536);
-    let flush = |group: &mut Vec<Vec<u8>>, w: &mut BufWriter<File>| -> io::Result<bool> {
+    let mut flush = |group: &mut Vec<Vec<u8>>, w: &mut BufWriter<File>| -> io::Result<bool> {
         if abort.load(std::sync::atomic::Ordering::Relaxed) { return Ok(false); }
-        let comp = compress_all(group, 1, threads);
+        let comp = pack_all(group, threads)?;
         for (raw, c) in group.iter().zip(&comp) {
-            w.write_all(&(raw.len() as u32).to_le_bytes())?;
-            w.write_all(&(c.len() as u32).to_le_bytes())?;
             w.write_all(c)?;
+            chunks.push(RunChunk { off, comp_len: c.len(), raw_len: raw.len() });
+            off += c.len() as u64;
         }
         group.clear();
         Ok(true)
@@ -531,13 +550,13 @@ fn write_run(b: &Batch, path: &PathBuf, threads: usize, abort: &std::sync::atomi
         cur.extend_from_slice(b.record(off));
         if cur.len() >= RUN_CHUNK {
             group.push(std::mem::replace(&mut cur, Vec::with_capacity(RUN_CHUNK + 65536)));
-            if group.len() >= 4 * threads && !flush(&mut group, &mut w)? { return Ok(false); }
+            if group.len() >= 4 * threads && !flush(&mut group, &mut w)? { return Ok(None); }
         }
     }
     if !cur.is_empty() { group.push(cur); }
-    if !group.is_empty() && !flush(&mut group, &mut w)? { return Ok(false); }
+    if !group.is_empty() && !flush(&mut group, &mut w)? { return Ok(None); }
     w.flush()?;
-    Ok(true)
+    Ok(Some(chunks))
 }
 
 /// A DEFLATE level 0-12 (`SortedBamWriter::new` checks the output level).
@@ -545,95 +564,125 @@ fn zlevel(lvl: i32) -> zflate::CompressionLevel {
     u8::try_from(lvl).ok().and_then(zflate::CompressionLevel::new).expect("DEFLATE level 0-12")
 }
 
-/// Deflate every buffer (level `lvl`) on up to `threads` threads, in order.
-fn compress_all(bufs: &[Vec<u8>], lvl: i32, threads: usize) -> Vec<Vec<u8>> {
+/// Pack the records of every buffer on up to `threads` threads, in order.
+fn pack_all(bufs: &[Vec<u8>], threads: usize) -> io::Result<Vec<Vec<u8>>> {
     let mut out: Vec<Vec<u8>> = vec![Vec::new(); bufs.len()];
     let per = bufs.len().div_ceil(threads.max(1)).max(1);
     std::thread::scope(|s| {
-        for (bs, os) in bufs.chunks(per).zip(out.chunks_mut(per)) {
-            s.spawn(move || {
-                let mut c = zflate::Compressor::new(zlevel(lvl));
-                for (b, o) in bs.iter().zip(os.iter_mut()) {
-                    let mut v = vec![0u8; zflate::deflate_compress_bound(b.len())];
-                    let n = c.deflate_compress(b, &mut v).expect("deflate");
-                    v.truncate(n);
-                    *o = v;
-                }
-            });
-        }
-    });
-    out
+        let packing: Vec<_> = bufs.chunks(per).zip(out.chunks_mut(per)).map(|(bs, os)| s.spawn(move || -> io::Result<()> {
+            let mut packer = Packer::new();
+            for (b, o) in bs.iter().zip(os) { *o = packer.pack(b)?; }
+            Ok(())
+        })).collect();
+        packing.into_iter().try_for_each(|h| h.join().map_err(|_| bad("spill thread panicked"))?)
+    })?;
+    Ok(out)
 }
 
 static RUN_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RUN_READ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RUN_DEC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Reads a run back, decompressing chunks on a prefetch thread.
-struct RunReader {
-    rx: Receiver<Receiver<io::Result<Vec<u8>>>>,
+/// A chunk to read back: from `file`, `off` and `comp_len` as in [`RunChunk`].
+struct ChunkJob { file: Arc<Mutex<File>>, off: u64, comp_len: usize, raw_len: usize, done: SyncSender<io::Result<Vec<u8>>> }
+
+/// Threads that read and decompress the chunks of all runs, in the order they are asked for.
+struct ChunkPool {
+    jobs: mpsc::Sender<ChunkJob>,
+    /// Buffers of used chunks, for the next ones.
+    spare: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// Chunks asked for and not yet used up, over all runs, and the number above which runs stop
+    /// reading further ahead.
+    held: usize,
+    max_held: usize,
+}
+
+impl ChunkPool {
+    fn new(threads: usize, max_held: usize) -> io::Result<ChunkPool> {
+        let (jobs, job_rx) = mpsc::channel::<ChunkJob>();
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let spare: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        for _ in 0..threads.max(1) {
+            let (jobs, spare) = (Arc::clone(&job_rx), Arc::clone(&spare));
+            std::thread::Builder::new().name("sort-dec".into()).spawn(move || {
+                let mut d = Unpacker::new();
+                let mut comp = Vec::new();
+                loop {
+                    let job = jobs.lock().unwrap().recv();
+                    let Ok(job) = job else { break };
+                    let mut raw = spare.lock().unwrap().pop().unwrap_or_default();
+                    let _ = job.done.send(read_chunk(&job, &mut d, &mut comp, &mut raw).map(|()| raw));
+                }
+            })?;
+        }
+        Ok(ChunkPool { jobs, spare, held: 0, max_held })
+    }
+}
+
+/// Read a chunk through `comp` and unpack it to `raw`.
+fn read_chunk(job: &ChunkJob, d: &mut Unpacker, comp: &mut Vec<u8>, raw: &mut Vec<u8>) -> io::Result<()> {
+    let t0 = std::time::Instant::now();
+    comp.resize(job.comp_len, 0);
+    {
+        let mut f = job.file.lock().unwrap();
+        f.seek(SeekFrom::Start(job.off))?;
+        f.read_exact(comp)?;
+    }
+    let t1 = std::time::Instant::now();
+    d.unpack(comp, job.raw_len, raw)?;
+    RUN_READ_NS.fetch_add((t1 - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    RUN_DEC_NS.fetch_add(t1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// Reads a run back in order, its chunks prepared ahead by a [`ChunkPool`].
+struct RunReader<'a> {
+    file: Arc<Mutex<File>>,
+    /// Chunks not yet asked for.
+    chunks: std::slice::Iter<'a, RunChunk>,
+    /// Chunks asked for, in order.
+    ahead: VecDeque<Receiver<io::Result<Vec<u8>>>>,
+    /// Chunks to have asked for: doubles with every chunk used, so the runs in use get most of
+    /// the pool and its memory.
+    depth: usize,
     buf: Vec<u8>,
     /// Current record: buf[cur.0..cur.1].
     cur: (usize, usize),
 }
 
-impl RunReader {
-    /// `dec` threads decompress chunks (in order) ahead of the merge, up to `ahead` chunks per
-    /// decoder in flight.
-    fn open(path: &PathBuf, dec: usize, ahead: usize) -> io::Result<RunReader> {
-        let mut r = BufReader::with_capacity(1 << 20, File::open(path)?);
-        let dec = dec.max(1);
-        // In-order futures: the feeder sends each chunk's result receiver, decoders fill them.
-        let (tx, rx) = mpsc::sync_channel::<Receiver<io::Result<Vec<u8>>>>(ahead.max(2) * dec);
-        let (job_tx, job_rx) = mpsc::sync_channel::<(Vec<u8>, usize, SyncSender<io::Result<Vec<u8>>>)>(dec);
-        let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
-        for _ in 0..dec {
-            let jr = job_rx.clone();
-            std::thread::Builder::new().name("sort-dec".into()).spawn(move || {
-                let mut d = zflate::Decompressor::new();
-                loop {
-                    let job = jr.lock().unwrap().recv();
-                    let Ok((c, raw, done)) = job else { break };
-                    let td = std::time::Instant::now();
-                    let mut out = vec![0u8; raw];
-                    let res = d.deflate_decompress(&c, &mut out).map(|_| out).map_err(|_| bad("corrupt temporary run"));
-                    RUN_DEC_NS.fetch_add(td.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                    let _ = done.send(res);
-                }
-            })?;
+impl<'a> RunReader<'a> {
+    fn open(path: &PathBuf, chunks: &'a [RunChunk], pool: &mut ChunkPool) -> io::Result<RunReader<'a>> {
+        let mut r = RunReader { file: Arc::new(Mutex::new(File::open(path)?)), chunks: chunks.iter(), ahead: VecDeque::new(), depth: 1, buf: Vec::new(), cur: (0, 0) };
+        r.ask(pool)?;
+        Ok(r)
+    }
+
+    /// Ask for the next chunks: one at least, up to `depth` while the pool's limit allows it.
+    fn ask(&mut self, pool: &mut ChunkPool) -> io::Result<()> {
+        while self.ahead.is_empty() || (self.ahead.len() < self.depth && pool.held < pool.max_held) {
+            let Some(c) = self.chunks.next() else { break };
+            let (done, chunk) = mpsc::sync_channel(1);
+            let job = ChunkJob { file: Arc::clone(&self.file), off: c.off, comp_len: c.comp_len, raw_len: c.raw_len, done };
+            pool.jobs.send(job).map_err(|_| bad("run decoders stopped"))?;
+            self.ahead.push_back(chunk);
+            pool.held += 1;
         }
-        std::thread::Builder::new().name("sort-run".into()).spawn(move || {
-            let mut hdr = [0u8; 8];
-            loop {
-                let tr = std::time::Instant::now();
-                match r.read_exact(&mut hdr) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                    Err(e) => { let (t, f) = mpsc::sync_channel(1); let _ = t.send(Err(e)); let _ = tx.send(f); break; }
-                }
-                let raw = u32::from_le_bytes(hdr[..4].try_into().unwrap()) as usize;
-                let cl = u32::from_le_bytes(hdr[4..].try_into().unwrap()) as usize;
-                let mut c = vec![0u8; cl];
-                if let Err(e) = r.read_exact(&mut c) { let (t, f) = mpsc::sync_channel(1); let _ = t.send(Err(e)); let _ = tx.send(f); break; }
-                RUN_READ_NS.fetch_add(tr.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                let (t, f) = mpsc::sync_channel(1);
-                if tx.send(f).is_err() || job_tx.send((c, raw, t)).is_err() { break; }
-            }
-        })?;
-        Ok(RunReader { rx, buf: Vec::new(), cur: (0, 0) })
+        Ok(())
     }
 
     /// Move to the next record; returns its sort key, or None at the end.
-    fn advance(&mut self) -> io::Result<Option<u64>> {
+    fn advance(&mut self, pool: &mut ChunkPool) -> io::Result<Option<u64>> {
         if self.cur.1 >= self.buf.len() {
+            if self.buf.capacity() > 0 {
+                pool.spare.lock().unwrap().push(std::mem::take(&mut self.buf));
+                pool.held -= 1;
+            }
+            let Some(chunk) = self.ahead.pop_front() else { return Ok(None) };
+            self.depth = (2 * self.depth).min(MAX_AHEAD);
+            self.ask(pool)?;
             let tw = std::time::Instant::now();
-            let got = self.rx.recv();
-            let chunk = match got {
-                Ok(fut) => fut.recv().map_err(|_| bad("run decoder stopped"))?,
-                Err(_) => return Ok(None),
-            };
+            self.buf = chunk.recv().map_err(|_| bad("run decoder stopped"))??;
             RUN_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            self.buf = chunk?;
             self.cur = (0, 0);
         }
         let o = self.cur.1;
@@ -672,25 +721,24 @@ fn rec_meta(r: &[u8], sb: u64, so: u32, eb: u64, eo: u32) -> RecMeta {
     let mapped = flag & 4 == 0;
     let mut rlen: i64 = 0;
     let cig_at = 36 + l_name;
-    let ops: Vec<u32> = (0..n_cig).map(|i| u32::from_le_bytes(r[cig_at + 4 * i..cig_at + 4 * i + 4].try_into().unwrap())).collect();
     // A long CIGAR is stored as <l_seq>S<rlen>N with the real one in CG: the N carries rlen.
-    for &c in &ops {
+    for op in r[cig_at..cig_at + 4 * n_cig].as_chunks::<4>().0 {
+        let c = u32::from_le_bytes(*op);
         if matches!(c & 15, 0 | 2 | 3 | 7 | 8) { rlen += (c >> 4) as i64; }
     }
     let end = if mapped && rlen > 0 { pos + rlen } else { pos + 1 };
     RecMeta { tid, beg: pos, end, bin, mapped, sb, so, eb, eo }
 }
 
-/// One BGZF block from raw data.
-fn bgzf_block(raw: &[u8], deflated: &[u8]) -> Vec<u8> {
+/// Append one BGZF block made from raw data.
+fn push_bgzf_block(raw: &[u8], deflated: &[u8], b: &mut Vec<u8>) {
     let total = 18 + deflated.len() + 8;
-    let mut b = Vec::with_capacity(total);
+    b.reserve(total);
     b.extend_from_slice(&[0x1f, 0x8b, 8, 4, 0, 0, 0, 0, 0, 0xff, 6, 0, b'B', b'C', 2, 0]);
     b.extend_from_slice(&((total - 1) as u16).to_le_bytes());
     b.extend_from_slice(deflated);
     b.extend_from_slice(&zflate::crc32(0, raw).to_le_bytes());
     b.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-    b
 }
 
 const BGZF_EOF: [u8; 28] = [0x1f, 0x8b, 8, 4, 0, 0, 0, 0, 0, 0xff, 6, 0, 0x42, 0x43, 2, 0, 0x1b, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -843,11 +891,13 @@ impl Indexer {
         raw.extend_from_slice(&self.n_no_coor.to_le_bytes());
         let mut w = BufWriter::new(File::create(path)?);
         let mut c = zflate::Compressor::new(zflate::CompressionLevel::DEFAULT);
-        let mut tmp = Vec::new();
+        let (mut tmp, mut block) = (Vec::new(), Vec::new());
         for chunk in raw.chunks(0xff00) {
             tmp.resize(zflate::deflate_compress_bound(chunk.len()), 0);
             let n = c.deflate_compress(chunk, &mut tmp).map_err(|_| bad("deflate failed"))?;
-            w.write_all(&bgzf_block(chunk, &tmp[..n]))?;
+            block.clear();
+            push_bgzf_block(chunk, &tmp[..n], &mut block);
+            w.write_all(&block)?;
         }
         w.write_all(&BGZF_EOF)?;
         w.flush()
@@ -866,39 +916,113 @@ fn fill_linear(linear: &mut [u64], off_beg: u64) {
 /// Where `merge_and_write` reports progress, and the number of records it will write.
 struct Progress<F> { total: u64, report: F }
 
-/// A compression job: raw BGZF blocks (numbered from `first_block`) and the records they hold.
-struct Job { seq: u64, blocks: Vec<Vec<u8>>, metas: Vec<RecMeta> }
+/// A compression job: the raw data of consecutive BGZF blocks, where each block ends in it, and
+/// the records they hold.
+struct Job { seq: u64, raw: Vec<u8>, ends: Vec<usize>, metas: Vec<RecMeta> }
+
+/// A compressed job: its BGZF blocks back to back, and each one's compressed and raw size.
+struct Packed { seq: u64, data: Vec<u8>, sizes: Vec<(u32, u32)>, metas: Vec<RecMeta> }
+
+/// The uncompressed BAM stream being cut into BGZF blocks and jobs.
+struct BlockStream {
+    raw: Vec<u8>,
+    ends: Vec<usize>,
+    metas: Vec<RecMeta>,
+    /// Number of the block being filled, over the whole file.
+    block_no: u64,
+    seq: u64,
+    jobs: SyncSender<Job>,
+    /// Buffers of compressed jobs, for the next ones.
+    spare: Receiver<Vec<u8>>,
+    /// Time spent waiting for the compressors.
+    blocked: std::time::Duration,
+}
+
+impl BlockStream {
+    /// Bytes in the block being filled.
+    fn filled(&self) -> usize { self.raw.len() - self.ends.last().copied().unwrap_or(0) }
+
+    fn cut(&mut self) {
+        self.ends.push(self.raw.len());
+        self.block_no += 1;
+    }
+
+    /// Append `data`, cutting blocks as they fill up.
+    fn push(&mut self, data: &[u8]) {
+        let mut end = self.ends.last().copied().unwrap_or(0) + BLOCK;
+        self.raw.extend_from_slice(data);
+        while end <= self.raw.len() {
+            self.ends.push(end);
+            self.block_no += 1;
+            end += BLOCK;
+        }
+    }
+
+    fn push_record(&mut self, rec: &[u8]) -> io::Result<()> {
+        // As htslib's bam_write1: start a new block if the record does not fit in this one.
+        if self.filled() > 0 && self.filled() + rec.len() > BLOCK { self.cut(); }
+        if self.ends.len() >= BLOCKS_PER_JOB { self.send()?; }
+        let (sb, so) = (self.block_no, self.filled() as u32);
+        self.push(rec);
+        self.metas.push(rec_meta(rec, sb, so, self.block_no, self.filled() as u32));
+        Ok(())
+    }
+
+    /// Hand over the finished blocks; the one being filled moves to the next job's buffer.
+    fn send(&mut self) -> io::Result<()> {
+        let mut next = self.spare.try_recv().unwrap_or_else(|_| Vec::with_capacity((BLOCKS_PER_JOB + 4) * BLOCK));
+        next.clear();
+        let end = self.ends.last().copied().unwrap_or(0);
+        next.extend_from_slice(&self.raw[end..]);
+        self.raw.truncate(end);
+        let job = Job { seq: self.seq, raw: std::mem::replace(&mut self.raw, next), ends: std::mem::take(&mut self.ends), metas: std::mem::take(&mut self.metas) };
+        self.seq += 1;
+        let ts = std::time::Instant::now();
+        let sent = self.jobs.send(job).map_err(|_| bad("compressor stopped"));
+        self.blocked += ts.elapsed();
+        sent
+    }
+}
 
 fn merge_and_write(
-    out_path: &str, header: &str, refs: &[(String, u32)], runs: &[PathBuf],
+    out_path: &str, header: &str, refs: &[(String, u32)], (runs, run_chunks): (&[PathBuf], &[Vec<RunChunk>]),
     mem: Vec<Batch>, cfg: &SortConfig, progress: Progress<impl Fn(BamProgress) + Send + 'static>,
 ) -> io::Result<u64> {
     let threads = cfg.threads.max(1);
     let level = cfg.level;
     let (job_tx, job_rx) = mpsc::sync_channel::<Job>(threads * 2);
-    let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
-    let (done_tx, done_rx) = mpsc::sync_channel::<(u64, Vec<Vec<u8>>, Vec<RecMeta>)>(threads * 2);
+    let job_rx = Arc::new(Mutex::new(job_rx));
+    let (done_tx, done_rx) = mpsc::sync_channel::<Packed>(threads * 2);
+    let (spare_tx, spare_rx) = mpsc::channel::<Vec<u8>>();
 
     // Compressors.
     let mut workers = Vec::new();
     for _ in 0..threads {
         let rx = job_rx.clone();
         let tx = done_tx.clone();
-        workers.push(std::thread::spawn(move || {
+        let spare = spare_tx.clone();
+        workers.push(std::thread::Builder::new().name("sort-bgzf".into()).spawn(move || {
             let mut c = zflate::Compressor::new(zlevel(level));
             let mut tmp = Vec::new();
             loop {
                 let job = match rx.lock().unwrap().recv() { Ok(j) => j, Err(_) => break };
-                let out: Vec<Vec<u8>> = job.blocks.iter().map(|raw| {
+                let mut data = Vec::with_capacity(job.raw.len() / 2);
+                let mut start = 0;
+                let sizes = job.ends.iter().map(|&end| {
+                    let raw = &job.raw[start..end];
+                    start = end;
                     tmp.resize(zflate::deflate_compress_bound(raw.len()), 0);
                     let n = c.deflate_compress(raw, &mut tmp).expect("deflate");
-                    bgzf_block(raw, &tmp[..n])
+                    let before = data.len();
+                    push_bgzf_block(raw, &tmp[..n], &mut data);
+                    ((data.len() - before) as u32, raw.len() as u32)
                 }).collect();
-                if tx.send((job.seq, out, job.metas)).is_err() { break; }
+                let _ = spare.send(job.raw);
+                if tx.send(Packed { seq: job.seq, data, sizes, metas: job.metas }).is_err() { break; }
             }
-        }));
+        })?);
     }
-    drop(done_tx);
+    drop((done_tx, spare_tx));
 
     // Writer: blocks in order, block file offsets → virtual offsets → index.
     let out_path_w = out_path.to_string();
@@ -907,7 +1031,7 @@ fn merge_and_write(
     let writer = std::thread::spawn(move || -> io::Result<()> {
         let mut w = BufWriter::with_capacity(4 << 20, File::create(&out_path_w)?);
         let mut idx = Indexer { refs: (0..n_refs).map(|_| RefIndex::default()).collect(), n_no_coor: 0, n_lvls };
-        let mut pending: BTreeMap<u64, (Vec<Vec<u8>>, Vec<RecMeta>)> = BTreeMap::new();
+        let mut pending: BTreeMap<u64, Packed> = BTreeMap::new();
         let mut next_seq = 0u64;
         let mut addr: Vec<u64> = Vec::new(); // file offset of each block written so far
         let mut raw_len: Vec<u32> = Vec::new(); // its uncompressed size (the BGZF ISIZE field)
@@ -926,18 +1050,18 @@ fn merge_and_write(
             if (b as usize) < raw_len.len() && o == raw_len[b as usize] { voff(addr, file_off, b + 1, 0) }
             else { voff(addr, file_off, b, o) }
         };
-        while let Ok((seq, blocks, metas)) = done_rx.recv() {
-            pending.insert(seq, (blocks, metas));
-            while let Some((blocks, metas)) = pending.remove(&next_seq) {
-                for b in &blocks {
+        while let Ok(packed) = done_rx.recv() {
+            pending.insert(packed.seq, packed);
+            while let Some(packed) = pending.remove(&next_seq) {
+                w.write_all(&packed.data)?;
+                for (size, raw) in packed.sizes {
                     addr.push(file_off);
-                    raw_len.push(u32::from_le_bytes(b[b.len() - 4..].try_into().unwrap()));
-                    w.write_all(b)?;
-                    file_off += b.len() as u64;
+                    raw_len.push(raw);
+                    file_off += u64::from(size);
                 }
-                written += metas.len() as u64;
+                written += packed.metas.len() as u64;
                 (progress.report)(BamProgress::Writing { done: written, total: progress.total });
-                held.extend(metas);
+                held.extend(packed.metas);
                 let known = addr.len() as u64;
                 let mut keep = Vec::new();
                 for m in held.drain(..) {
@@ -961,20 +1085,8 @@ fn merge_and_write(
     });
 
     // Merge (this thread): header block(s), then records in order.
-    let mut seq = 0u64;
-    let mut blocks: Vec<Vec<u8>> = Vec::new();
-    let mut metas: Vec<RecMeta> = Vec::new();
-    let mut cur: Vec<u8> = Vec::with_capacity(BLOCK);
-    let mut block_no: u64 = 0;
     let t_merge_start = std::time::Instant::now();
-    let send_blocked = std::cell::Cell::new(std::time::Duration::ZERO);
-    let send = |seq: &mut u64, blocks: &mut Vec<Vec<u8>>, metas: &mut Vec<RecMeta>| -> io::Result<()> {
-        let ts = std::time::Instant::now();
-        let _g = scopeguard(|| send_blocked.set(send_blocked.get() + ts.elapsed()));
-        job_tx.send(Job { seq: *seq, blocks: std::mem::take(blocks), metas: std::mem::take(metas) }).map_err(|_| bad("compressor stopped"))?;
-        *seq += 1;
-        Ok(())
-    };
+    let mut out = BlockStream { raw: Vec::new(), ends: Vec::new(), metas: Vec::new(), block_no: 0, seq: 0, jobs: job_tx, spare: spare_rx, blocked: std::time::Duration::ZERO };
     // Header: htslib writes it in its own block(s).
     let mut h = Vec::new();
     h.extend_from_slice(b"BAM\x01");
@@ -987,71 +1099,48 @@ fn merge_and_write(
         h.push(0);
         h.extend_from_slice(&len.to_le_bytes());
     }
-    for c in h.chunks(BLOCK) { blocks.push(c.to_vec()); block_no += 1; }
+    out.push(&h);
+    if out.filled() > 0 { out.cut(); }
 
     // Sources in input order: runs (creation order), then the in-memory batches; ties go to the
     // earliest source, so equal keys keep input order.
-    let dec = (threads / runs.len().max(1)).clamp(1, 4);
-    // Chunks decoded ahead per run: with only two, the merge waits on the decoders most of the
-    // time (each run's next chunk is rarely ready when its buffer empties). Spend up to the sort
-    // memory budget on lookahead (mapping memory is free by now), 2 to 16 chunks per decoder.
-    let ahead = (cfg.mem / (runs.len().max(1) * dec * RUN_CHUNK)).clamp(2, 16);
-    let mut readers: Vec<RunReader> = runs.iter().map(|p| RunReader::open(p, dec, ahead)).collect::<io::Result<_>>()?;
+    // Chunks are read ahead up to the sort memory budget (mapping memory is free by now), or as
+    // far as it takes for one run to be read at full speed.
+    let decoders = threads.div_ceil(4);
+    let mut pool = ChunkPool::new(decoders, (cfg.mem / RUN_CHUNK).max(runs.len() + MAX_AHEAD))?;
+    let mut readers: Vec<RunReader> = runs.iter().zip(run_chunks).map(|(p, c)| RunReader::open(p, c, &mut pool)).collect::<io::Result<_>>()?;
     let n_runs = readers.len();
     let mut mem_i = vec![0usize; mem.len()];
     let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
     for (s, r) in readers.iter_mut().enumerate() {
-        if let Some(k) = r.advance()? { heap.push(Reverse((k, s))); }
+        if let Some(k) = r.advance(&mut pool)? { heap.push(Reverse((k, s))); }
     }
     for (m, b) in mem.iter().enumerate() {
         if let Some(&(k, _)) = b.ents.first() { heap.push(Reverse((k, n_runs + m))); }
     }
     let mut n_rec = 0u64;
     while let Some(Reverse((_, s))) = heap.pop() {
-        let rec: &[u8] = if s >= n_runs {
-            let m = s - n_runs;
-            mem_i[m] += 1;
-            mem[m].record(mem[m].ents[mem_i[m] - 1].1)
-        } else {
-            readers[s].current()
-        };
-        // As htslib's bam_write1: start a new block if the record does not fit in this one.
-        if !cur.is_empty() && cur.len() + rec.len() > BLOCK {
-            blocks.push(std::mem::replace(&mut cur, Vec::with_capacity(BLOCK)));
-            block_no += 1;
-            if blocks.len() >= BLOCKS_PER_JOB { send(&mut seq, &mut blocks, &mut metas)?; }
-        }
-        let (sb, so) = (block_no, cur.len() as u32);
-        let mut rest = rec;
-        while !rest.is_empty() {
-            let take = (BLOCK - cur.len()).min(rest.len());
-            cur.extend_from_slice(&rest[..take]);
-            rest = &rest[take..];
-            if cur.len() == BLOCK {
-                blocks.push(std::mem::replace(&mut cur, Vec::with_capacity(BLOCK)));
-                block_no += 1;
-            }
-        }
-        metas.push(rec_meta(rec, sb, so, block_no, cur.len() as u32));
-        // Refill source s.
+        // Write source s's record and refill the heap from it.
         if s >= n_runs {
             let m = s - n_runs;
+            mem_i[m] += 1;
+            out.push_record(mem[m].record(mem[m].ents[mem_i[m] - 1].1))?;
             if let Some(&(k, _)) = mem[m].ents.get(mem_i[m]) { heap.push(Reverse((k, s))); }
-        } else if let Some(k) = readers[s].advance()? {
-            heap.push(Reverse((k, s)));
+        } else {
+            out.push_record(readers[s].current())?;
+            if let Some(k) = readers[s].advance(&mut pool)? { heap.push(Reverse((k, s))); }
         }
-        if blocks.len() >= BLOCKS_PER_JOB { send(&mut seq, &mut blocks, &mut metas)?; }
         n_rec += 1;
     }
-    if !cur.is_empty() { blocks.push(cur); }
-    if !blocks.is_empty() || !metas.is_empty() { send(&mut seq, &mut blocks, &mut metas)?; }
+    if out.filled() > 0 { out.cut(); }
+    if !out.ends.is_empty() || !out.metas.is_empty() { out.send()?; }
     let t_merge_end = std::time::Instant::now();
-    let merge_busy = (t_merge_end - t_merge_start).saturating_sub(send_blocked.get());
-    drop(job_tx);
+    let merge_busy = (t_merge_end - t_merge_start).saturating_sub(out.blocked);
+    drop((out, pool));
     for h in workers { h.join().map_err(|_| bad("compressor panicked"))?; }
     writer.join().map_err(|_| bad("writer panicked"))??;
     if std::env::var_os("BONEFISH_SORT_TIMING").is_some() {
-        eprintln!("[sort] {} runs, {} decoders x {} chunks ahead each", runs.len(), dec, ahead);
+        eprintln!("[sort] {} runs, {} decoders", runs.len(), decoders);
         eprintln!("[sort] merge loop done {:.2}s before compressors+writer finished; merge thread busy {:.2}s (of which waiting for runs {:.2}s); run readers: file reads {:.2}s, decompression {:.2}s", t_merge_end.elapsed().as_secs_f64(), merge_busy.as_secs_f64(), RUN_WAIT_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9, RUN_READ_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9, RUN_DEC_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9);
     }
     Ok(n_rec)
@@ -1115,6 +1204,36 @@ mod tests {
         }
         assert_eq!(done, 20);
         assert!(bam.with_extension("bam.bai").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Runs of several chunks merge to the same file as one batch sorted in memory, for reads that
+    /// come nearly in coordinate order (runs used one after the other) and in random order.
+    #[test]
+    fn runs_merge_as_in_memory() {
+        let dir = std::env::temp_dir().join(format!("bonefish-sort-runs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for ordered in [true, false] {
+            let write = |mem: usize| -> (Vec<u8>, Vec<u8>) {
+                let bam = dir.join("out.bam");
+                let cfg = SortConfig { mem, tmp_prefix: dir.join("tmp").to_str().unwrap().to_owned(), threads: 3, level: 1 };
+                let mut sorter = SortedBamWriter::new(bam.to_str().unwrap(), cfg).unwrap();
+                writeln!(sorter, "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:ref\tLN:100000000").unwrap();
+                let mut x = 88172645463325252u64;
+                let mut rnd = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
+                for i in 0..6000 {
+                    // A few records are longer than a BGZF block, and positions repeat.
+                    let len = if i % 500 == 7 { 100_000 } else { 3000 + (rnd() % 3000) as usize };
+                    let pos = if ordered { i / 3 * 1000 + rnd() % 5000 } else { rnd() % 2000 * 1000 } + 1;
+                    let seq: String = (0..len).map(|_| b"ACGT"[(rnd() & 3) as usize] as char).collect();
+                    writeln!(sorter, "read{i}\t0\tref\t{pos}\t60\t{len}M\t*\t0\t0\t{seq}\t{}", "I".repeat(len)).unwrap();
+                }
+                assert_eq!(sorter.runs.len() >= 3, mem < 1 << 30);
+                assert_eq!(sorter.finish().unwrap(), 6000);
+                (std::fs::read(&bam).unwrap(), std::fs::read(dir.join("out.bam.bai")).unwrap())
+            };
+            assert!(write(20 << 20) == write(1 << 30), "ordered: {ordered}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
