@@ -4,18 +4,19 @@ Each release's binaries and full notes are on the
 [releases page](https://github.com/DylanCosto/bonefish/releases). "Output" means the alignment
 records. Earlier entries quote the MD5 of the genome-wide HG001 sample's SAM output, `@PG` lines removed.
 
-## Unreleased
+## v0.6.1 (2026-12-26)
 
 - Fixed: a build with rustc 1.98.0 or 1.98.1 could crash (segmentation fault) while chaining on a
-  CPU with AVX-512. The compiler merged a masked load with the permute after it into an instruction that
-  reads past the end of a list. The released 0.6.0 binary does not have it.
+  CPU with AVX-512. The compiler merged a masked load with the permute after it into an instruction
+  that reads past the end of a list. The released 0.6.0 binary does not have it.
 - Faster `--sort`: the temporary runs are written in a format of their own, which takes far less CPU
-  time than DEFLATE for about the same size, and are read back by several threads, so that reads
-  that arrive nearly in order (an aligned file mapped again) no longer wait for one of them.
+  time than DEFLATE for about the same size, and several threads read them back. Reads that arrive
+  nearly in order (an aligned file mapped again) no longer wait for one thread.
 - The reference index is built on all threads.
-- zflate 1.2.0: `--sort-level 1` compresses sorted BAM of HiFi reads 5 times as fast as level 6
-  did, to about the same size; level 6 makes it 8% smaller than before.
-- The output is unchanged; the bytes of a sorted BAM differ, as they are compressed differently.
+- zflate 1.2.0: `--sort-level 1` compresses sorted BAM of HiFi reads 5 times as fast as level 6 did,
+  to about the same size. Level 6 now makes the file 8% smaller than before.
+- The alignment records are unchanged. The bytes of a sorted BAM differ, because it is compressed
+  differently.
 
 ## v0.6.0 (2026-12-23)
 
